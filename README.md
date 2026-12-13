@@ -96,7 +96,7 @@ Put a `.devpilot.md` (or `AGENTS.md` / `CLAUDE.md`) in a repo to give the agent 
 
 ## How it works
 
-```
+```text
 devpilot/
   cli.py          commands and the chat loop
   agent.py        the tool loop: model -> tool calls -> results -> model, with a step limit
