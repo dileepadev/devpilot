@@ -102,6 +102,8 @@ devpilot chat                                 # interactive, with every tool
 
 Use `-C path/to/repo` to work on another folder, `-v` to watch tool output, and `--max-steps` to give the agent more room on big tasks.
 
+Answers print as the model writes them when the output is a terminal. Use `--no-stream` (or `DEVPILOT_STREAM=0`) to wait for the whole answer, and `--stream` (or `DEVPILOT_STREAM=1`) to stream into a pipe. Providers that don't stream fall back to a normal request on their own. `devpilot commit` never streams, because you approve the whole message.
+
 ## Deploy doctor setup
 
 Each integration turns on when its variables are set. Tokens are read from the environment, sent only to their own service and never written anywhere.
@@ -140,7 +142,7 @@ devpilot/
   cli.py          commands and the chat loop
   agent.py        the tool loop: model -> tool calls -> results -> model, with a step limit
   config.py       providers, keys and settings from the environment
-  llm.py          OpenAI-compatible and Anthropic clients with retries
+  llm.py          OpenAI-compatible and Anthropic clients with retries and streaming
   approval.py     confirmation gate and the dangerous-command list
   prompts.py      system prompt and the prompt for each mode
   tools/repo.py   project_info, list_files, read_file, search_code, git, edit_file, write_file, run_tests, run_command
@@ -161,7 +163,6 @@ The tests need no network access and no API keys. A scripted fake model drives t
 
 ## Ideas for next steps
 
-- Streaming output token by token
 - `devpilot pr`: open a pull request with the review and commit message
 - Watch mode for `deploy` that alerts when a new deployment fails
 - More integrations: Netlify, Railway, Sentry, Azure App Service

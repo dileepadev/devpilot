@@ -16,9 +16,11 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
-from devpilot.http import HttpClient, HttpError, raise_for_status
+from devpilot.http import HttpClient, HttpError, Response, StreamResponse, raise_for_status
+
+TextCallback = Callable[[str], None]
 
 
 @dataclass
@@ -44,6 +46,8 @@ class AssistantMessage:
     # The provider's own content blocks, when a client needs them back unchanged
     # on the next request (Anthropic's thinking blocks). Never shown to anyone.
     raw_blocks: list[dict[str, Any]] | None = None
+    # True when the text was already shown as it streamed in.
+    streamed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         msg: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
@@ -101,6 +105,112 @@ def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: 
         return resp.json()
 
 
+# Statuses after which a provider is retried once without streaming, in case
+# it doesn't support it. Auth failures and rate limits are not among them.
+_NO_STREAM_STATUSES = {400, 404, 405, 415, 422, 501}
+
+
+def _stream_with_retries(client: Any, url: str, headers: dict[str, str],
+                         payload: dict[str, Any]) -> StreamResponse | None:
+    """POST a streaming request. Returns None when the provider seems not to stream."""
+    attempt = 0
+    while True:
+        try:
+            resp = client.http.post_stream(url, headers=headers, json_body=payload, timeout=client.timeout)
+        except HttpError as e:
+            if attempt < client.max_retries:
+                attempt += 1
+                client._sleep(min(2 ** attempt, 20))
+                continue
+            hint = " Is Ollama running?" if ":11434" in client.base_url else ""
+            raise LLMError(f"Could not reach the model at {client.base_url}.{hint} ({e})") from e
+        if resp.status in (429, 500, 502, 503, 504, 529) and attempt < client.max_retries:
+            resp.read_text()
+            attempt += 1
+            client._sleep(_retry_delay(resp.headers, attempt))
+            continue
+        if resp.status in _NO_STREAM_STATUSES:
+            resp.read_text()
+            return None
+        if resp.status >= 400:
+            try:
+                raise_for_status(Response(resp.status, resp.headers, resp.read_text()))
+            except HttpError as e:
+                raise LLMError(f"The model provider returned an error. {e}") from e
+        return resp
+
+
+def sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
+    """Parse server-sent events into JSON objects.
+
+    A server that ignores ``stream`` and sends one JSON body yields a single
+    ``{"__full__": body}`` item instead.
+    """
+    lines = iter(lines)
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith(("data:", "event:", ":", "id:", "retry:")):
+            rest = "\n".join([line, *lines])
+            try:
+                yield {"__full__": json.loads(rest)}
+            except ValueError as e:
+                raise LLMError(f"Unexpected response from the model: {rest[:300]}") from e
+            return
+        if not stripped.startswith("data:"):
+            continue
+        data = stripped[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            item = json.loads(data)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            yield item
+
+
+def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallback) -> AssistantMessage:
+    """Build one reply from chat-completion chunks, including tool calls split across chunks."""
+    text: list[str] = []
+    calls: dict[Any, dict[str, str]] = {}
+    usage: dict[str, int] = {}
+    for ev in events:
+        if "__full__" in ev:
+            return parse_completion(ev["__full__"])
+        if ev.get("error"):
+            err = ev["error"]
+            raise LLMError(f"The model provider returned an error. {err.get('message', err) if isinstance(err, dict) else err}")
+        if isinstance(ev.get("usage"), dict):
+            usage = {k: v for k, v in ev["usage"].items() if isinstance(v, int)}
+        for choice in ev.get("choices") or []:
+            delta = choice.get("delta") or choice.get("message") or {}
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                text.append(piece)
+                on_text(piece)
+            for tc in delta.get("tool_calls") or []:
+                key: Any = tc.get("index")
+                if key is None:  # some servers send each call whole, with no index
+                    key = tc.get("id") or len(calls)
+                slot = calls.setdefault(key, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name") and not slot["name"]:
+                    slot["name"] = fn["name"]
+                args = fn.get("arguments")
+                if isinstance(args, dict):
+                    slot["arguments"] = json.dumps(args)
+                elif isinstance(args, str):
+                    slot["arguments"] += args
+    tool_calls = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"] or "{}")
+                  for i, c in enumerate(calls.values()) if c["name"]]
+    content = "".join(text)
+    return AssistantMessage(content=content or None, tool_calls=tool_calls, usage=usage, streamed=bool(content))
+
+
 def _model_ids(data: Any) -> list[str]:
     items = data.get("data") if isinstance(data, dict) else data
     if isinstance(data, dict) and items is None:
@@ -123,6 +233,7 @@ class OpenAICompatibleClient:
         *,
         http: HttpClient | None = None,
         auth: str = "bearer",
+        on_text: TextCallback | None = None,
         temperature: float = 0.2,
         timeout: float = 120.0,
         max_retries: int = 3,
@@ -133,6 +244,8 @@ class OpenAICompatibleClient:
         self.api_key = api_key
         self.http = http or HttpClient()
         self.auth = auth
+        self.on_text = on_text
+        self.stream = on_text is not None
         self.temperature = temperature
         self.timeout = timeout
         self.max_retries = max_retries
@@ -151,8 +264,13 @@ class OpenAICompatibleClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        return parse_completion(_post_with_retries(self, f"{self.base_url}/chat/completions", self._headers(),
-                                                   payload))
+        url = f"{self.base_url}/chat/completions"
+        if self.stream and self.on_text:
+            resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
+            if resp is not None:
+                return assemble_openai_stream(sse_events(resp.lines), self.on_text)
+            self.stream = False  # this provider doesn't stream; stop trying
+        return parse_completion(_post_with_retries(self, url, self._headers(), payload))
 
     def list_models(self) -> list[str]:
         try:
@@ -204,6 +322,7 @@ class AnthropicClient:
         api_key: str | None = None,
         *,
         http: HttpClient | None = None,
+        on_text: TextCallback | None = None,
         max_tokens: int = 16000,
         timeout: float = 300.0,
         max_retries: int = 3,
@@ -213,6 +332,8 @@ class AnthropicClient:
         self.model = model
         self.api_key = api_key
         self.http = http or HttpClient()
+        self.on_text = on_text
+        self.stream = on_text is not None
         self.max_tokens = max_tokens
         self.timeout = timeout
         self.max_retries = max_retries
@@ -231,7 +352,13 @@ class AnthropicClient:
             payload["system"] = system
         if tools:
             payload["tools"] = to_anthropic_tools(tools)
-        return parse_anthropic(_post_with_retries(self, f"{self.base_url}/messages", self._headers(), payload))
+        url = f"{self.base_url}/messages"
+        if self.stream and self.on_text:
+            resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
+            if resp is not None:
+                return assemble_anthropic_stream(sse_events(resp.lines), self.on_text)
+            self.stream = False
+        return parse_anthropic(_post_with_retries(self, url, self._headers(), payload))
 
     def list_models(self) -> list[str]:
         try:
@@ -319,8 +446,69 @@ def parse_anthropic(data: Any) -> AssistantMessage:
     return AssistantMessage(content=content or None, tool_calls=calls, usage=usage, raw_blocks=data["content"])
 
 
-def make_client(cfg: Any, http: HttpClient | None = None) -> OpenAICompatibleClient | AnthropicClient:
-    """Build the client that matches the configured provider's protocol."""
+def assemble_anthropic_stream(events: Iterator[dict[str, Any]], on_text: TextCallback) -> AssistantMessage:
+    """Rebuild a Messages API reply from its stream events.
+
+    Thinking blocks keep their signatures, so they can be sent back unchanged.
+    """
+    blocks: dict[int, dict[str, Any]] = {}
+    partial_json: dict[int, list[str]] = {}
+    stop_reason = None
+    usage: dict[str, int] = {}
+    streamed = False
+    for ev in events:
+        if "__full__" in ev:
+            return parse_anthropic(ev["__full__"])
+        kind = ev.get("type")
+        if kind == "error":
+            err = ev.get("error") or {}
+            raise LLMError(f"The model provider returned an error. {err.get('message', err)}")
+        if kind == "message_start":
+            u = (ev.get("message") or {}).get("usage") or {}
+            usage.update({k: v for k, v in u.items() if isinstance(v, int)})
+        elif kind == "content_block_start":
+            blocks[ev.get("index", len(blocks))] = dict(ev.get("content_block") or {})
+        elif kind == "content_block_delta":
+            i = ev.get("index", 0)
+            block = blocks.setdefault(i, {"type": "text", "text": ""})
+            delta = ev.get("delta") or {}
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                piece = delta.get("text", "")
+                block["text"] = block.get("text", "") + piece
+                if piece:
+                    on_text(piece)
+                    streamed = True
+            elif dtype == "input_json_delta":
+                partial_json.setdefault(i, []).append(delta.get("partial_json", ""))
+            elif dtype == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+            elif dtype == "signature_delta":
+                block["signature"] = block.get("signature", "") + delta.get("signature", "")
+        elif kind == "message_delta":
+            stop_reason = (ev.get("delta") or {}).get("stop_reason") or stop_reason
+            u = ev.get("usage") or {}
+            usage.update({k: v for k, v in u.items() if isinstance(v, int)})
+    for i, parts in partial_json.items():
+        if blocks.get(i, {}).get("type") == "tool_use":
+            joined = "".join(parts)
+            try:
+                blocks[i]["input"] = json.loads(joined) if joined.strip() else {}
+            except ValueError:
+                blocks[i]["input"] = {}
+    content = [blocks[i] for i in sorted(blocks)]
+    msg = parse_anthropic({"content": content, "stop_reason": stop_reason, "usage": usage})
+    msg.streamed = streamed
+    return msg
+
+
+def make_client(cfg: Any, http: HttpClient | None = None,
+                on_text: TextCallback | None = None) -> OpenAICompatibleClient | AnthropicClient:
+    """Build the client that matches the configured provider's protocol.
+
+    Pass ``on_text`` to stream: it gets each piece of the answer as it arrives.
+    """
     if getattr(cfg, "api", "openai") == "anthropic":
-        return AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http)
-    return OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http, auth=getattr(cfg, "auth", "bearer"))
+        return AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http, on_text=on_text)
+    return OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http,
+                                  auth=getattr(cfg, "auth", "bearer"), on_text=on_text)

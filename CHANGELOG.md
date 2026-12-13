@@ -16,6 +16,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 ### Added - Unreleased
 
 - Model choice from any provider: 18 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
+- Answers stream as the model writes them, for OpenAI-compatible and Anthropic providers, with tool calls rebuilt from their pieces and a fallback for providers that don't stream; `--stream`, `--no-stream` and `DEVPILOT_STREAM` (fixes #19)
 - `devpilot providers` lists every provider and whether its key is set; `devpilot models` lists the models a provider offers (fixes #28)
 
 ### Fixed - Unreleased

@@ -43,6 +43,17 @@ class Response:
         return json.loads(self.text) if self.text else None
 
 
+@dataclass
+class StreamResponse:
+    """A response read line by line, for server-sent events."""
+    status: int
+    headers: dict[str, str]
+    lines: Iterator[str]
+
+    def read_text(self) -> str:
+        return "\n".join(self.lines)
+
+
 Transport = Callable[[Request], Response]
 
 
@@ -95,6 +106,41 @@ class HttpClient:
             body = json.dumps(json_body).encode("utf-8")
             hdrs["Content-Type"] = "application/json"
         return self.transport(Request(method, url, hdrs, body, timeout, follow_redirects))
+
+    def post_stream(self, url: str, *, headers: dict[str, str] | None = None, json_body: Any = None,
+                    timeout: float = 120.0) -> StreamResponse:
+        """POST and read the reply line by line as it arrives.
+
+        With a test transport the whole body comes back at once and is split
+        into lines, so a fake stream is a body of ``data:`` lines.
+        """
+        hdrs = {"Accept": "text/event-stream", "User-Agent": "devpilot-cli", "Content-Type": "application/json"}
+        hdrs.update(headers or {})
+        body = json.dumps(json_body).encode("utf-8")
+        if self.transport is not urllib_transport:
+            resp = self.transport(Request("POST", url, hdrs, body, timeout))
+            return StreamResponse(resp.status, resp.headers, iter(resp.text.splitlines()))
+        r = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+        try:
+            resp = urllib.request.urlopen(r, timeout=timeout)  # noqa: S310 (the URL is the configured endpoint)
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", errors="replace") if e.fp else ""
+            return StreamResponse(e.code, {k.lower(): v for k, v in (e.headers or {}).items()},
+                                  iter(text.splitlines()))
+        except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
+            reason = getattr(e, "reason", e)
+            raise HttpError(0, f"could not reach {urllib.parse.urlsplit(url).netloc}: {reason}") from e
+
+        def lines() -> Iterator[str]:
+            try:
+                for raw in resp:
+                    yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            except (socket.timeout, TimeoutError) as e:
+                raise HttpError(0, f"the stream from {urllib.parse.urlsplit(url).netloc} went quiet") from e
+            finally:
+                resp.close()
+
+        return StreamResponse(resp.status, {k.lower(): v for k, v in resp.headers.items()}, lines())
 
     def get_json(self, url: str, **kwargs: Any) -> Any:
         resp = self.request("GET", url, **kwargs)

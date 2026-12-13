@@ -47,6 +47,10 @@ def _common(p: argparse.ArgumentParser) -> None:
     g.add_argument("-y", "--yes", action="store_true",
                    help="approve edits and commands without asking (dangerous commands still ask)")
     g.add_argument("-v", "--verbose", action="store_true", help="show tool output as it runs")
+    s = g.add_mutually_exclusive_group()
+    s.add_argument("--stream", dest="stream", action="store_true", default=None,
+                   help="print the answer as it is written (default when the output is a terminal)")
+    s.add_argument("--no-stream", dest="stream", action="store_false", help="print the answer when it is done")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -102,8 +106,23 @@ def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
     return f"Here are the {label}:\n\n{stat}\n```diff\n{diff}\n```"
 
 
+def want_stream(flag: bool | None, env: dict[str, str], ui: UI, command: str) -> bool:
+    """--stream/--no-stream, then DEVPILOT_STREAM, then: stream when stdout is a terminal."""
+    if command == "commit":
+        return False  # the message must arrive whole, to be shown and approved
+    if flag is not None:
+        return flag
+    value = env.get("DEVPILOT_STREAM", "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    isatty = getattr(ui.out, "isatty", None)
+    return bool(isatty and isatty())
+
+
 def build_agent(cfg: Config, mode: str, ui: UI, approver: Approver, *, http: HttpClient | None = None,
-                model: ChatModel | None = None) -> tuple[Agent, list[str]]:
+                model: ChatModel | None = None, stream: bool = False) -> tuple[Agent, list[str]]:
     http = http or HttpClient()
     registry = Registry()
     RepoTools(cfg.repo, approver, cfg.test_command, secret_env=cfg.secret_env_vars).register(registry)
@@ -111,7 +130,7 @@ def build_agent(cfg: Config, mode: str, ui: UI, approver: Approver, *, http: Htt
     read_only = mode in READ_ONLY_MODES
     if read_only:
         registry = registry.without_risky()
-    model = model or make_client(cfg, http)
+    model = model or make_client(cfg, http, on_text=ui.stream_text if stream else None)
     agent = Agent(model, registry, system_prompt(cfg.repo, integrations, read_only), ui=ui,
                   max_steps=cfg.max_steps, secrets=cfg.secrets())
     return agent, integrations
@@ -208,7 +227,10 @@ def _chat(agent: Agent, ui: UI, input_fn: Callable[[str], str]) -> int:
         except KeyboardInterrupt:
             ui.warn("Interrupted.")
             continue
-        ui.answer("\n" + ui.bold("devpilot › ") + result.answer + "\n")
+        if result.streamed:
+            ui.answer("")
+        else:
+            ui.answer("\n" + ui.bold("devpilot › ") + result.answer + "\n")
 
 
 def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, http: HttpClient | None = None,
@@ -272,7 +294,9 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
         ui.error(str(e))
         return 1
 
-    agent, integrations = build_agent(cfg, mode, ui, approver, http=http, model=model)
+    environ = dict(os.environ) if env is None else env
+    stream = want_stream(args.stream, environ, ui, command)
+    agent, integrations = build_agent(cfg, mode, ui, approver, http=http, model=model, stream=stream)
     ui.info(f"devpilot · {cfg.provider}/{cfg.model} · {cfg.repo}")
 
     if command == "deploy" and not integrations:
@@ -292,7 +316,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
         ui.warn("Interrupted.")
         return 130
 
-    ui.answer(result.answer)
+    if not result.streamed:
+        ui.answer(result.answer)
     if result.hit_step_limit:
         ui.warn(f"Stopped at the step limit ({cfg.max_steps}). Use --max-steps to allow more.")
     if result.usage.get("total_tokens"):

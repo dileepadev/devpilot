@@ -16,6 +16,7 @@ class UI:
             color = self.err.isatty() and not os.environ.get("NO_COLOR")
         self.color = color
         self.verbose = verbose
+        self._mid_stream = False
 
     def _c(self, code: str, text: str) -> str:
         return f"\033[{code}m{text}\033[0m" if self.color else text
@@ -57,7 +58,21 @@ class UI:
             print(self.dim("    " + preview.replace("\n", "\n    ")), file=self.err, flush=True)
 
     def answer(self, text: str) -> None:
+        self.end_stream()
         print(text, file=self.out, flush=True)
+
+    def stream_text(self, text: str) -> None:
+        """Print part of an answer as it arrives, with no newline."""
+        self.out.write(text)
+        self.out.flush()
+        self._mid_stream = True
+
+    def end_stream(self) -> None:
+        """Finish a streamed answer with a newline, if one was being printed."""
+        if self._mid_stream:
+            self.out.write("\n")
+            self.out.flush()
+            self._mid_stream = False
 
     def diff(self, text: str) -> str:
         if not self.color:

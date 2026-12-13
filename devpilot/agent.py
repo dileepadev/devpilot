@@ -18,6 +18,7 @@ class RunResult:
     tool_calls: list[str] = field(default_factory=list)
     hit_step_limit: bool = False
     usage: dict[str, int] = field(default_factory=dict)
+    streamed: bool = False  # the answer was already printed as it arrived
 
 
 def _summarize_args(args: dict[str, Any]) -> str:
@@ -49,12 +50,15 @@ class Agent:
 
         for step in range(1, self.max_steps + 1):
             reply = self.model.chat(self.messages, schemas)
+            if reply.streamed:
+                self.ui.end_stream()
             for k, v in reply.usage.items():
                 usage[k] = usage.get(k, 0) + v
             self.messages.append(reply.to_dict())
             if not reply.tool_calls:
-                return RunResult((reply.content or "").strip(), step, calls_made, usage=usage)
-            if reply.content and reply.content.strip():
+                return RunResult((reply.content or "").strip(), step, calls_made, usage=usage,
+                                 streamed=reply.streamed)
+            if reply.content and reply.content.strip() and not reply.streamed:
                 self.ui.info(reply.content.strip())
             for call in reply.tool_calls:
                 calls_made.append(call.name)
@@ -67,9 +71,11 @@ class Agent:
             "You have reached the step limit. Stop calling tools and give your best final answer now, "
             "including what you could not finish.")})
         reply = self.model.chat(self.messages, None)
+        if reply.streamed:
+            self.ui.end_stream()
         self.messages.append(reply.to_dict())
         return RunResult((reply.content or "").strip(), self.max_steps, calls_made, hit_step_limit=True,
-                         usage=usage)
+                         usage=usage, streamed=reply.streamed)
 
     def _execute(self, call: ToolCall) -> str:
         try:
