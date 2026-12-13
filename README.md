@@ -112,13 +112,17 @@ Each integration turns on when its variables are set. Tokens are read from the e
 | --- | --- | --- |
 | Vercel | `VERCEL_TOKEN`, optional `VERCEL_TEAM_ID`, `VERCEL_PROJECT` | Vercel account settings, Tokens |
 | Supabase | `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` | Supabase account, Access Tokens; the ref is in the project URL |
+| Netlify | `NETLIFY_AUTH_TOKEN`, optional `NETLIFY_SITE_ID` | Netlify user settings, Applications, Personal access tokens; the site id is in Site configuration, or comes from `.netlify/state.json` after `netlify link` |
 | GitHub Actions | `GITHUB_TOKEN` (or `GH_TOKEN`) | a fine-grained token with Actions read access, or `gh auth token` |
+| Sentry | `SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, optional `SENTRY_PROJECT`, `SENTRY_URL` for self-hosted | Sentry, Settings, Auth Tokens, with the `event:read`, `project:read` and `org:read` scopes |
 
 What the agent can read:
 
 - **Vercel:** projects, recent deployments by state or target, a deployment's error code and message, build logs, and runtime (function) logs
 - **Supabase:** project and service health, and recent logs per source (`edge_logs`, `postgres_logs`, `auth_logs`, `function_logs` and more), errors only by default, plus custom read-only log SQL
+- **Netlify:** sites, recent deploys by state, and a deploy's error message, commit and build summary
 - **GitHub Actions:** recent runs, and for a failed run the failing jobs, steps and the part of the log around the first error
+- **Sentry:** issues for a project or the whole organization (unresolved, last 24 hours by default), and an issue's latest event with the exception, the in-app stack frames with `file:line`, and the release
 
 All deploy tools are read-only. devpilot never redeploys, rolls back or changes settings.
 
@@ -146,7 +150,7 @@ devpilot/
   approval.py     confirmation gate and the dangerous-command list
   prompts.py      system prompt and the prompt for each mode
   tools/repo.py   project_info, list_files, read_file, search_code, git, edit_file, write_file, run_tests, run_command
-  tools/deploy.py Vercel, Supabase and GitHub Actions tools
+  tools/deploy.py Vercel, Netlify, Supabase, GitHub Actions and Sentry tools
   http.py         small urllib wrapper that tests replace with a fake
 ```
 
@@ -159,10 +163,10 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The tests need no network access and no API keys. A scripted fake model drives the agent, a fake transport stands in for Vercel, Supabase and GitHub, and one end-to-end test runs the real CLI against a local fake OpenAI-compatible server on `127.0.0.1`.
+The tests need no network access and no API keys. A scripted fake model drives the agent, a fake transport stands in for Vercel, Netlify, Supabase, GitHub and Sentry, and one end-to-end test runs the real CLI against a local fake OpenAI-compatible server on `127.0.0.1`.
 
 ## Ideas for next steps
 
 - `devpilot pr`: open a pull request with the review and commit message
 - Watch mode for `deploy` that alerts when a new deployment fails
-- More integrations: Netlify, Railway, Sentry, Azure App Service
+- More integrations: Railway, Fly.io, Azure App Service

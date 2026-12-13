@@ -1,4 +1,4 @@
-"""Deploy doctor tools: Vercel deployments, Supabase logs and GitHub Actions.
+"""Deploy doctor tools: Vercel, Netlify, Supabase, GitHub Actions and Sentry.
 
 All of these are read-only. Tokens come from environment variables and are
 only sent to the service they belong to.
@@ -6,6 +6,7 @@ only sent to the service they belong to.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,7 @@ from devpilot.tools import Registry, Tool, ToolError
 VERCEL_API = "https://api.vercel.com"
 SUPABASE_API = "https://api.supabase.com"
 GITHUB_API = "https://api.github.com"
+NETLIFY_API = "https://api.netlify.com/api/v1"
 
 SUPABASE_SOURCES = [
     "edge_logs", "postgres_logs", "postgrest_logs", "auth_logs", "auth_audit_logs", "storage_logs",
@@ -381,6 +383,174 @@ class GitHubCITools:
                           obj({"run_id": I, "repo": S, "log_lines": I}, ["run_id"]), self.failed_jobs, group="deploy"))
 
 
+# --------------------------------------------------------------- Netlify
+def detect_netlify_site(root: Path) -> str | None:
+    """The site id that 'netlify link' saves in .netlify/state.json."""
+    try:
+        data = json.loads((root / ".netlify" / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    site = data.get("siteId") if isinstance(data, dict) else None
+    return site if isinstance(site, str) and site else None
+
+
+class NetlifyTools:
+    def __init__(self, integrations: Integrations, http: HttpClient, root: Path):
+        self.token = integrations.netlify_token
+        self.site_id = integrations.netlify_site_id or detect_netlify_site(root)
+        self.http = http
+
+    def _get(self, path: str, params: dict | None = None) -> Any:
+        try:
+            return self.http.get_json(f"{NETLIFY_API}{path}", params=params,
+                                      headers={"Authorization": f"Bearer {self.token}"})
+        except HttpError as e:
+            hint = " Check that NETLIFY_AUTH_TOKEN is valid." if e.status in (401, 403) else ""
+            raise ToolError(f"Netlify API error {e.status}: {e}{hint}") from e
+
+    def _site(self, site: str | None) -> str:
+        site = site or self.site_id
+        if not site:
+            raise ToolError("No Netlify site chosen. Pass site (an id or name from netlify_sites), "
+                            "or set NETLIFY_SITE_ID.")
+        return site
+
+    def sites(self, limit: int = 20) -> str:
+        data = self._get("/sites", {"filter": "all", "per_page": max(1, min(int(limit), 100))})
+        rows = [f"- {x.get('name')} (id {x.get('id')}) {x.get('ssl_url') or x.get('url') or ''}".rstrip()
+                for x in data or []]
+        return "\n".join(rows) or "No Netlify sites found."
+
+    def deploys(self, site: str | None = None, state: str | None = None, limit: int = 10) -> str:
+        data = self._get(f"/sites/{self._site(site)}/deploys", {"per_page": max(1, min(int(limit), 50))})
+        rows = []
+        for d in data or []:
+            if state and d.get("state") != state:
+                continue
+            rows.append(
+                f"- {d.get('id')} | {d.get('state')} | {d.get('context') or ''} | {d.get('created_at')} | "
+                f"branch {d.get('branch') or 'n/a'} @ {(d.get('commit_ref') or '')[:7]}"
+                + (f" | \"{_short(d.get('title'), 80)}\"" if d.get("title") else "")
+                + (f" | error: {_short(d.get('error_message'), 200)}" if d.get("error_message") else "")
+            )
+        return "\n".join(rows) or "No Netlify deploys found for that filter."
+
+    def deploy(self, deploy_id: str) -> str:
+        d = self._get(f"/deploys/{deploy_id}")
+        summary = d.get("summary") or {}
+        messages = [f"  - {m.get('type')}: {m.get('title')} {_short(m.get('description'), 200)}"
+                    for m in summary.get("messages") or [] if isinstance(m, dict)]
+        fields = {
+            "id": d.get("id"), "site": d.get("name"), "state": d.get("state"), "context": d.get("context"),
+            "branch": d.get("branch"), "commit": d.get("commit_ref"), "title": d.get("title"),
+            "created": d.get("created_at"), "published": d.get("published_at"),
+            "build seconds": d.get("deploy_time"), "url": d.get("deploy_ssl_url") or d.get("deploy_url"),
+            "error": d.get("error_message"), "framework": d.get("framework"),
+        }
+        out = "\n".join(f"{k}: {v}" for k, v in fields.items() if v not in (None, "", []))
+        if messages:
+            out += "\nmessages:\n" + "\n".join(messages)
+        if d.get("state") == "error":
+            out += ("\nThe full build log is in the Netlify UI; read the error above, then the build command "
+                    "and config (netlify.toml, package.json) in this repo.")
+        return out
+
+    def register(self, registry: Registry) -> None:
+        S, I = {"type": "string"}, {"type": "integer"}
+
+        def obj(props, req=None):
+            return {"type": "object", "properties": props, "required": req or []}
+
+        registry.add(Tool("netlify_sites", "List the Netlify sites this token can see.",
+                          obj({"limit": I}), self.sites, group="deploy"))
+        registry.add(Tool("netlify_deploys", "List recent Netlify deploys for a site (default: NETLIFY_SITE_ID or "
+                          "the linked site). state can be error, ready, building, etc.",
+                          obj({"site": S, "state": S, "limit": I}), self.deploys, group="deploy"))
+        registry.add(Tool("netlify_deploy", "Show one Netlify deploy: state, error message, commit and build "
+                          "summary.", obj({"deploy_id": S}, ["deploy_id"]), self.deploy, group="deploy"))
+
+
+# ---------------------------------------------------------------- Sentry
+class SentryTools:
+    def __init__(self, integrations: Integrations, http: HttpClient):
+        self.token = integrations.sentry_token
+        self.org = integrations.sentry_org
+        self.project = integrations.sentry_project
+        self.api = f"{integrations.sentry_url.rstrip('/')}/api/0"
+        self.http = http
+
+    def _get(self, path: str, params: dict | None = None) -> Any:
+        try:
+            return self.http.get_json(f"{self.api}{path}", params=params,
+                                      headers={"Authorization": f"Bearer {self.token}"})
+        except HttpError as e:
+            hint = " Check SENTRY_AUTH_TOKEN (scopes event:read, project:read) and SENTRY_ORG." \
+                if e.status in (401, 403) else ""
+            raise ToolError(f"Sentry API error {e.status}: {e}{hint}") from e
+
+    def issues(self, project: str | None = None, query: str = "is:unresolved", period: str = "24h",
+               sort: str = "date", limit: int = 10) -> str:
+        if period not in ("1h", "24h", "7d", "14d", "30d", "90d"):
+            raise ToolError("period must be one of 1h, 24h, 7d, 14d, 30d or 90d")
+        if sort not in ("date", "new", "freq", "user"):
+            raise ToolError("sort must be date, new, freq or user")
+        project = project or self.project
+        params = {"query": query, "statsPeriod": period, "sort": sort, "limit": max(1, min(int(limit), 50))}
+        if project:
+            data = self._get(f"/projects/{self.org}/{project}/issues/", params)
+        else:
+            data = self._get(f"/organizations/{self.org}/issues/", params)
+        rows = [
+            f"- {x.get('id')} {x.get('shortId') or ''} | {x.get('level')} | {_short(x.get('title'), 120)} | "
+            f"in {x.get('culprit') or 'n/a'} | {x.get('count')} events, {x.get('userCount')} users | "
+            f"last {x.get('lastSeen')} | first {x.get('firstSeen')}"
+            for x in data or []
+        ]
+        return "\n".join(rows) or f"No Sentry issues match '{query}' in the last {period}."
+
+    def latest_event(self, issue_id: str, frames: int = 12) -> str:
+        e = self._get(f"/organizations/{self.org}/issues/{issue_id}/events/latest/")
+        out = [f"issue {issue_id}: {_short(e.get('title'), 200)}",
+               f"event {e.get('eventID') or e.get('id')} at {e.get('dateCreated')}"]
+        tags = {t.get("key"): t.get("value") for t in e.get("tags") or [] if isinstance(t, dict)}
+        for key in ("release", "environment", "transaction", "url", "browser", "runtime"):
+            if tags.get(key):
+                out.append(f"{key}: {tags[key]}")
+        for entry in e.get("entries") or []:
+            if entry.get("type") != "exception":
+                continue
+            for exc in (entry.get("data") or {}).get("values") or []:
+                out.append(f"\n{exc.get('type')}: {_short(exc.get('value'), 400)}")
+                stack = ((exc.get("stacktrace") or {}).get("frames") or [])
+                in_app = [f for f in stack if f.get("inApp")] or stack
+                for f in in_app[-int(frames):][::-1]:  # innermost first
+                    where = f.get("filename") or f.get("absPath") or f.get("module") or "?"
+                    out.append(f"  at {f.get('function') or '?'} ({where}:{f.get('lineNo')})"
+                               + ("" if f.get("inApp") else " [library]"))
+                    line = next((c[1] for c in f.get("context") or [] if c and c[0] == f.get("lineNo")), None)
+                    if line:
+                        out.append(f"      {line.strip()}")
+        if len(out) == 2:
+            out.append(_short(e.get("message") or (e.get("metadata") or {}).get("value"), 600))
+        return "\n".join(out)
+
+    def register(self, registry: Registry) -> None:
+        S, I = {"type": "string"}, {"type": "integer"}
+
+        def obj(props, req=None):
+            return {"type": "object", "properties": props, "required": req or []}
+
+        registry.add(Tool("sentry_issues", "List Sentry issues (errors in production) for the project "
+                          "(default SENTRY_PROJECT, else the whole org). query uses Sentry search, e.g. "
+                          "'is:unresolved level:error'.",
+                          obj({"project": S, "query": S, "period": {**S, "enum": ["1h", "24h", "7d", "14d", "30d", "90d"]},
+                               "sort": {**S, "enum": ["date", "new", "freq", "user"]}, "limit": I}),
+                          self.issues, group="deploy"))
+        registry.add(Tool("sentry_latest_event", "Show the latest event of a Sentry issue: the exception, "
+                          "the in-app stack frames with file:line, and tags such as release.",
+                          obj({"issue_id": S, "frames": I}, ["issue_id"]), self.latest_event, group="deploy"))
+
+
 def register_deploy_tools(registry: Registry, integrations: Integrations, http: HttpClient, root: Path) -> list[str]:
     """Register whichever integrations have credentials. Returns their names."""
     enabled = []
@@ -390,7 +560,13 @@ def register_deploy_tools(registry: Registry, integrations: Integrations, http: 
     if integrations.supabase:
         SupabaseTools(integrations, http).register(registry)
         enabled.append("Supabase")
+    if integrations.netlify:
+        NetlifyTools(integrations, http, root).register(registry)
+        enabled.append("Netlify")
     if integrations.github:
         GitHubCITools(integrations, http, root).register(registry)
         enabled.append("GitHub Actions")
+    if integrations.sentry:
+        SentryTools(integrations, http).register(registry)
+        enabled.append("Sentry")
     return enabled

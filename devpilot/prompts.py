@@ -21,7 +21,7 @@ Deploy and CI access: {names}. When something broke in production, start from th
 """
 
 INTEGRATIONS_OFF = """
-No deploy integrations are configured (VERCEL_TOKEN, SUPABASE_ACCESS_TOKEN with SUPABASE_PROJECT_REF, GITHUB_TOKEN). If the user asks about deployments, say which variable to set.
+No deploy integrations are configured (VERCEL_TOKEN, NETLIFY_AUTH_TOKEN, SUPABASE_ACCESS_TOKEN with SUPABASE_PROJECT_REF, GITHUB_TOKEN, SENTRY_AUTH_TOKEN with SENTRY_ORG). If the user asks about deployments, say which variable to set.
 """
 
 READ_ONLY_RULES = """
@@ -60,8 +60,9 @@ MODES = {
     ),
     "deploy": (
         "Act as a deploy doctor. {input}\n\n"
-        "Check what is available: the latest Vercel deployments (failed ones first), their build logs and "
-        "runtime errors, Supabase health and error logs, and recent failing GitHub Actions runs. For each "
+        "Check what is available: the latest Vercel or Netlify deployments (failed ones first), their build "
+        "logs and runtime errors, Supabase health and error logs, recent failing GitHub Actions runs, and "
+        "new or frequent Sentry issues with their stack traces. For each "
         "problem you find: quote the key error line, find the code or config in this repo that causes it, "
         "explain the root cause in plain words, and give the fix (as a diff when it's a code change). If "
         "everything is healthy, say so in one line. Do not change files or redeploy."

@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     review = add("review", "review your git changes like a senior engineer")
     review.add_argument("--staged", action="store_true", help="review only staged changes")
     review.add_argument("--base", help="review everything since this branch or commit, e.g. main")
-    add("deploy", "diagnose Vercel, Supabase and CI failures and map them to code").add_argument(
+    add("deploy", "diagnose Vercel, Netlify, Supabase, CI and Sentry failures and map them to code").add_argument(
         "focus", nargs="*", help="optional focus, e.g. 'production 500s on /api/chat'")
     commit = add("commit", "write a commit message for staged changes")
     commit.add_argument("--apply", action="store_true", help="run git commit with the message (asks first)")
@@ -150,7 +150,9 @@ def _doctor(cfg: Config, ui: UI) -> int:
         f"test cmd:    {repo_tools.detect_test_command() or 'not detected (set DEVPILOT_TEST_CMD)'}",
         f"vercel:      {tick(i.vercel)}" + (f" (team {i.vercel_team_id})" if i.vercel_team_id else ""),
         f"supabase:    {tick(i.supabase)}" + (f" (project {i.supabase_project_ref})" if i.supabase else ""),
+        f"netlify:     {tick(i.netlify)}" + (f" (site {i.netlify_site_id})" if i.netlify_site_id else ""),
         f"github ci:   {tick(i.github)}",
+        f"sentry:      {tick(i.sentry)}" + (f" (org {i.sentry_org})" if i.sentry else ""),
     ]
     ui.answer("\n".join(lines))
     return 0
@@ -300,8 +302,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
     ui.info(f"devpilot · {cfg.provider}/{cfg.model} · {cfg.repo}")
 
     if command == "deploy" and not integrations:
-        ui.warn("No deploy integrations are set up. Set VERCEL_TOKEN, SUPABASE_ACCESS_TOKEN with "
-                "SUPABASE_PROJECT_REF, or GITHUB_TOKEN, then try again.")
+        ui.warn("No deploy integrations are set up. Set VERCEL_TOKEN, NETLIFY_AUTH_TOKEN, SUPABASE_ACCESS_TOKEN "
+                "with SUPABASE_PROJECT_REF, GITHUB_TOKEN, or SENTRY_AUTH_TOKEN with SENTRY_ORG, then try again.")
         return 2
 
     if command == "chat":

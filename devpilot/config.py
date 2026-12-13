@@ -78,7 +78,8 @@ AUTO_ORDER = ["gemini", "openrouter", "openai", "anthropic", "groq", "mistral", 
 API_STYLES = ("openai", "anthropic")
 AUTH_STYLES = ("bearer", "api-key")
 
-INTEGRATION_SECRET_VARS = ["VERCEL_TOKEN", "SUPABASE_ACCESS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]
+INTEGRATION_SECRET_VARS = ["VERCEL_TOKEN", "SUPABASE_ACCESS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+                           "NETLIFY_AUTH_TOKEN", "SENTRY_AUTH_TOKEN"]
 
 # Environment variables that hold secrets. They are kept out of commands the
 # agent runs and masked in anything sent to the model. Keys named in a
@@ -101,6 +102,20 @@ class Integrations:
     supabase_token: str | None = None
     supabase_project_ref: str | None = None
     github_token: str | None = None
+    netlify_token: str | None = None
+    netlify_site_id: str | None = None
+    sentry_token: str | None = None
+    sentry_org: str | None = None
+    sentry_project: str | None = None
+    sentry_url: str = "https://sentry.io"
+
+    @property
+    def netlify(self) -> bool:
+        return bool(self.netlify_token)
+
+    @property
+    def sentry(self) -> bool:
+        return bool(self.sentry_token and self.sentry_org)
 
     @property
     def vercel(self) -> bool:
@@ -132,8 +147,8 @@ class Config:
     extra_secret_env: list[str] = field(default_factory=list)
 
     def secrets(self) -> list[str]:
-        vals = [self.api_key, self.integrations.vercel_token, self.integrations.supabase_token,
-                self.integrations.github_token]
+        i = self.integrations
+        vals = [self.api_key, i.vercel_token, i.supabase_token, i.github_token, i.netlify_token, i.sentry_token]
         return [v for v in vals if v and len(v) >= 8]
 
     @property
@@ -308,6 +323,12 @@ def load_config(
         supabase_token=_env(env, "SUPABASE_ACCESS_TOKEN"),
         supabase_project_ref=_env(env, "SUPABASE_PROJECT_REF"),
         github_token=_env(env, "GITHUB_TOKEN") or _env(env, "GH_TOKEN"),
+        netlify_token=_env(env, "NETLIFY_AUTH_TOKEN"),
+        netlify_site_id=_env(env, "NETLIFY_SITE_ID"),
+        sentry_token=_env(env, "SENTRY_AUTH_TOKEN"),
+        sentry_org=_env(env, "SENTRY_ORG"),
+        sentry_project=_env(env, "SENTRY_PROJECT"),
+        sentry_url=(_env(env, "SENTRY_URL") or "https://sentry.io").rstrip("/"),
     )
 
     extra = [p.key_env for p in providers.values() if p.key_env and p.key_env not in SECRET_ENV_VARS]
