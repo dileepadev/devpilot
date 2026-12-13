@@ -24,6 +24,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- The read-only `git` tool refuses options that write a file, run a program or read outside the repository or a secret file, and `git branch` and `git tag` only list; the dangerous-command list also catches `rm --recursive --force`, git global options such as `git -C . push`, `vercel --prod`, `netlify deploy`, `gh` commands that post to GitHub and more package publishers (refs #9)
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
 
 ### Changed - Unreleased
