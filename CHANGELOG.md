@@ -19,6 +19,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 - Answers stream as the model writes them, for OpenAI-compatible and Anthropic providers, with tool calls rebuilt from their pieces and a fallback for providers that don't stream; `--stream`, `--no-stream` and `DEVPILOT_STREAM` (fixes #19)
 - Read-only Netlify tools (sites, deploys, a deploy's error) and Sentry tools (issues, an issue's latest exception and stack frames), each registered only when its token is set (fixes #23)
 - `devpilot pr [number]` reviews a GitHub pull request from its diff and check results, read-only; `--post` posts the review as a comment only after a person approves it, even with `--yes` (fixes #21)
+- `devpilot deploy --watch` checks Vercel, Netlify and GitHub Actions at a safe interval and explains each new failure, then keeps watching; `--interval` and `--max-checks` (fixes #22)
 - `devpilot providers` lists every provider and whether its key is set; `devpilot models` lists the models a provider offers (fixes #28)
 
 ### Fixed - Unreleased

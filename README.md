@@ -98,6 +98,7 @@ devpilot pr 42 --post                         # then post the review on the PR (
 
 devpilot deploy                               # what's broken right now, and why?
 devpilot deploy "production 500s on /api/chat since this morning"
+devpilot deploy --watch                       # keep checking, and explain each new failure
 
 git add -A && devpilot commit --apply         # writes the message, asks, then commits
 devpilot chat                                 # interactive, with every tool
@@ -118,6 +119,8 @@ Each integration turns on when its variables are set. Tokens are read from the e
 | Netlify | `NETLIFY_AUTH_TOKEN`, optional `NETLIFY_SITE_ID` | Netlify user settings, Applications, Personal access tokens; the site id is in Site configuration, or comes from `.netlify/state.json` after `netlify link` |
 | GitHub Actions and pull requests | `GITHUB_TOKEN` (or `GH_TOKEN`) | a fine-grained token with read access to the repo's Actions, pull requests and commit statuses (and write access to pull requests for `devpilot pr --post`), or `gh auth token` |
 | Sentry | `SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, optional `SENTRY_PROJECT`, `SENTRY_URL` for self-hosted | Sentry, Settings, Auth Tokens, with the `event:read`, `project:read` and `org:read` scopes |
+
+With `--watch`, devpilot checks the newest Vercel deployments, Netlify deploys and GitHub Actions runs every 60 seconds (`--interval`, at least 30), and explains each one that fails after you start watching, then keeps watching. It only reads, and Ctrl+C stops it. `--max-checks N` stops after N checks, for scripts.
 
 What the agent can read:
 
@@ -171,5 +174,4 @@ The tests need no network access and no API keys. A scripted fake model drives t
 
 ## Ideas for next steps
 
-- Watch mode for `deploy` that alerts when a new deployment fails
 - More integrations: Railway, Fly.io, Azure App Service

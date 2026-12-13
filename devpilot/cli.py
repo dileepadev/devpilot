@@ -6,6 +6,7 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from typing import Callable, Sequence
 
 from devpilot import __version__
@@ -19,6 +20,7 @@ from devpilot.tools import Registry, ToolError, redact
 from devpilot.tools.deploy import GitHubCITools, register_deploy_tools
 from devpilot.tools.repo import RepoTools
 from devpilot.ui import UI
+from devpilot.watch import DEFAULT_INTERVAL, MIN_INTERVAL, build_sources, failure_focus, watch
 
 MAX_DIFF_CHARS = 60_000
 
@@ -31,6 +33,7 @@ EPILOG = """examples:
   devpilot review --base main       # review your branch before opening a PR
   devpilot pr 42                    # review GitHub pull request 42 (--post to comment, asks first)
   devpilot deploy                   # why did the last deploy fail?
+  devpilot deploy --watch           # keep checking deploys and explain each new failure
   devpilot commit --apply           # write a commit message for staged changes
   devpilot chat                     # interactive session with every tool
   devpilot providers                # every model provider and whether its key is set
@@ -79,8 +82,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the GitHub repo (default: from the repo's 'origin' remote)")
     pr.add_argument("--post", action="store_true",
                     help="post the review on the pull request as a comment (always asks first)")
-    add("deploy", "diagnose Vercel, Netlify, Supabase, CI and Sentry failures and map them to code").add_argument(
-        "focus", nargs="*", help="optional focus, e.g. 'production 500s on /api/chat'")
+    deploy = add("deploy", "diagnose Vercel, Netlify, Supabase, CI and Sentry failures and map them to code")
+    deploy.add_argument("focus", nargs="*", help="optional focus, e.g. 'production 500s on /api/chat'")
+    deploy.add_argument("--watch", action="store_true",
+                        help="keep checking Vercel, Netlify and GitHub Actions, and explain each new failure")
+    deploy.add_argument("--interval", type=_interval, default=DEFAULT_INTERVAL, metavar="SECONDS",
+                        help=f"seconds between checks with --watch (default {DEFAULT_INTERVAL}, "
+                             f"at least {MIN_INTERVAL})")
+    deploy.add_argument("--max-checks", type=int, metavar="N", help="stop watching after N checks")
     commit = add("commit", "write a commit message for staged changes")
     commit.add_argument("--apply", action="store_true", help="run git commit with the message (asks first)")
     add("chat", "interactive session with every tool")
@@ -88,6 +97,16 @@ def build_parser() -> argparse.ArgumentParser:
     add("providers", "list the model providers you can use and whether each one's key is set")
     add("models", "list the models the chosen provider offers")
     return parser
+
+
+def _interval(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value}") from None
+    if seconds < MIN_INTERVAL:
+        raise argparse.ArgumentTypeError(f"use at least {MIN_INTERVAL} seconds, to stay within API rate limits")
+    return seconds
 
 
 def _git(cfg: Config, *args: str) -> str:
@@ -123,6 +142,29 @@ def _pr_input(github: GitHubCITools, number: int, repo: str | None, secrets: lis
 
 
 REVIEW_FOOTER = "\n\n---\n_Review written by devpilot. A person approved posting it._"
+
+
+def _watch(cfg: Config, agent: Agent, ui: UI, http: HttpClient, args: argparse.Namespace,
+           sleep: Callable[[float], None]) -> int:
+    sources = build_sources(cfg.integrations, http, cfg.repo, ui)
+    if not sources:
+        ui.error("Watching needs Vercel (VERCEL_TOKEN), Netlify (NETLIFY_AUTH_TOKEN with a linked site) "
+                 "or GitHub Actions (GITHUB_TOKEN with a GitHub 'origin' remote).")
+        return 2
+    extra = " ".join(args.focus)
+
+    def explain(d) -> None:
+        agent.reset()  # each failure gets a fresh conversation
+        try:
+            result = agent.run(task_prompt("deploy", failure_focus(d) + (f" Also: {extra}" if extra else "")))
+        except LLMError as e:
+            ui.error(f"Could not explain the failure: {e}")
+            return
+        if not result.streamed:
+            ui.answer(result.answer)
+        ui.info("Still watching.")
+
+    return watch(sources, explain, ui, interval=args.interval, max_checks=args.max_checks, sleep=sleep)
 
 
 def _post_review(github: GitHubCITools, number: int, repo: str | None, answer: str, approver: Approver,
@@ -278,7 +320,7 @@ def _chat(agent: Agent, ui: UI, input_fn: Callable[[str], str]) -> int:
 
 def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, http: HttpClient | None = None,
          ui: UI | None = None, input_fn: Callable[[str], str] | None = None, env: dict[str, str] | None = None,
-         interactive: bool | None = None) -> int:
+         interactive: bool | None = None, sleep: Callable[[float], None] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
@@ -356,6 +398,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
 
     if command == "chat":
         return _chat(agent, ui, input_fn)
+    if command == "deploy" and args.watch:
+        return _watch(cfg, agent, ui, http or HttpClient(), args, sleep or time.sleep)
 
     try:
         result = agent.run(task_prompt(mode, text))
