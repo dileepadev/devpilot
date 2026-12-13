@@ -47,6 +47,15 @@ def is_secret_file(path: Path) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in SECRET_FILE_PATTERNS)
 
 
+def python_command() -> str:
+    """The command that runs Python for a project's tests.
+
+    `python` when it is on the PATH (an active virtualenv, Windows), otherwise
+    `python3`: macOS, Debian and Ubuntu ship only `python3`.
+    """
+    return "python" if shutil.which("python") or not shutil.which("python3") else "python3"
+
+
 class RepoTools:
     def __init__(self, root: Path, approver: Approver, test_command: str | None = None,
                  command_timeout: int = 180, secret_env: list[str] | None = None):
@@ -242,7 +251,7 @@ class RepoTools:
                 return f"{runner} test" if runner != "npm" else "npm test --silent"
         if (r / "pyproject.toml").exists() or (r / "pytest.ini").exists() or (r / "tests").is_dir() \
                 or (r / "setup.cfg").exists():
-            return "python -m pytest -q"
+            return f"{python_command()} -m pytest -q"
         if (r / "go.mod").exists():
             return "go test ./..."
         if (r / "Cargo.toml").exists():
