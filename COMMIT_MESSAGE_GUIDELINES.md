@@ -49,21 +49,21 @@ The `<type>` field indicates the nature of the changes made in the commit. Use o
 
 The `<scope>` is optional, but recommended. It names the part of devpilot the commit affects. Scopes follow the repository layout:
 
-| Scope    | Description                                                          |
-|----------|----------------------------------------------------------------------|
-| repo     | Project-wide configuration, community files and templates           |
-| deps     | Dependency updates (`pyproject.toml`)                                |
-| config   | `devpilot/config.py`: providers, environment variables, settings     |
-| llm      | `devpilot/llm.py` and `devpilot/http.py`: the model client and HTTP  |
-| agent    | `devpilot/agent.py` and `devpilot/prompts.py`: the tool loop, modes  |
-| tools    | `devpilot/tools/`: the tool registry and redaction                   |
+| Scope      | Description                                                          |
+| ---------- | -------------------------------------------------------------------- |
+| repo       | Project-wide configuration, community files and templates            |
+| deps       | Dependency updates (`pyproject.toml`)                                |
+| config     | `devpilot/config.py`: providers, environment variables, settings     |
+| llm        | `devpilot/llm.py` and `devpilot/http.py`: the model client and HTTP  |
+| agent      | `devpilot/agent.py` and `devpilot/prompts.py`: the tool loop, modes  |
+| tools      | `devpilot/tools/`: the tool registry and redaction                   |
 | repo-tools | `devpilot/tools/repo.py`: files, search, git, edits, tests, commands |
-| deploy   | `devpilot/tools/deploy.py`: Vercel, Supabase and GitHub Actions      |
-| approval | `devpilot/approval.py`: the approval gate and dangerous commands     |
-| cli      | `devpilot/cli.py` and `devpilot/ui.py`: commands and terminal output |
-| tests    | `tests/` and the fakes in `tests/conftest.py`                        |
-| security | Sandbox, redaction, scans, security controls                         |
-| release  | Version bumps and release commits                                    |
+| deploy     | `devpilot/tools/deploy.py`: Vercel, Supabase and GitHub Actions      |
+| approval   | `devpilot/approval.py`: the approval gate and dangerous commands     |
+| cli        | `devpilot/cli.py` and `devpilot/ui.py`: commands and terminal output |
+| tests      | `tests/` and the fakes in `tests/conftest.py`                        |
+| security   | Sandbox, redaction, scans, security controls                         |
+| release    | Version bumps and release commits                                    |
 
 ### `<short message>`
 

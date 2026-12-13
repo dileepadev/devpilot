@@ -9,7 +9,6 @@ This project follows a versioning pattern similar to [Semantic Versioning](https
   - [Format](#format)
     - [Examples](#examples)
   - [Planned Releases](#planned-releases)
-  - [What Else Is Versioned](#what-else-is-versioned)
   - [Release Process](#release-process)
     - [Typical Steps](#typical-steps)
   - [Pre-release Versions](#pre-release-versions)
@@ -44,10 +43,10 @@ While devpilot is below `1.0.0`, any release may contain breaking changes.
 
 Each phase of the [development plan](https://github.com/dileepadev/devpilot/issues/1) ends with a tagged release:
 
-| Version  | Milestone              | Phase                                                         |
-| -------- | ---------------------- | ------------------------------------------------------------- |
-| `v0.1.0` | M1: core agent         | [Phase 1 · Core agent](https://github.com/dileepadev/devpilot/issues/5)          |
-| `v0.2.0` | M2: deploy doctor      | [Phase 2 · Deploy doctor](https://github.com/dileepadev/devpilot/issues/11)      |
+| Version  | Milestone                | Phase                                                                            |
+| -------- | ------------------------ | -------------------------------------------------------------------------------- |
+| `v0.1.0` | M1: core agent           | [Phase 1 · Core agent](https://github.com/dileepadev/devpilot/issues/5)          |
+| `v0.2.0` | M2: deploy doctor        | [Phase 2 · Deploy doctor](https://github.com/dileepadev/devpilot/issues/11)      |
 | `v1.0.0` | M3: tested and published | [Phase 3 · Polish and publish](https://github.com/dileepadev/devpilot/issues/16) |
 
 ## Release Process
