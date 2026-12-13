@@ -1,3 +1,7 @@
+import os
+import sys
+from pathlib import Path
+
 import pytest
 
 from devpilot.approval import Approver
@@ -123,11 +127,23 @@ def test_dangerous_command_needs_a_person_even_with_yes(repo, ui):
     assert (repo / "app").exists()
 
 
-def test_detects_python_tests_and_runs_them(repo, ui):
+def test_detects_python_tests_and_runs_them(repo, ui, monkeypatch):
+    # Find the Python running this suite (it has pytest) first, as an active virtualenv would.
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}")
     t = tools(repo, ui)
-    assert t.detect_test_command() == "python -m pytest -q"
+    assert t.detect_test_command() in ("python -m pytest -q", "python3 -m pytest -q")
     out = t.run_tests()
     assert "exit code 1" in out and "assert -1 == 5" in out
+
+
+@pytest.mark.parametrize("on_path, expected", [
+    ({"python", "python3"}, "python -m pytest -q"),
+    ({"python3"}, "python3 -m pytest -q"),  # macOS, Debian and Ubuntu
+    (set(), "python -m pytest -q"),
+])
+def test_python_test_command_uses_the_python_on_path(repo, ui, monkeypatch, on_path, expected):
+    monkeypatch.setattr("devpilot.tools.repo.shutil.which", lambda name: f"/usr/bin/{name}" if name in on_path else None)
+    assert tools(repo, ui).detect_test_command() == expected
 
 
 def test_detect_test_command_node(tmp_path, ui):

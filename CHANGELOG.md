@@ -25,6 +25,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 ### Fixed - Unreleased
 
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
+- Python tests run with `python3` where there is no `python` command, as on macOS, Debian and Ubuntu, instead of failing with `python: not found` (fixes #37)
 
 ### Changed - Unreleased
 

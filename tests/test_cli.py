@@ -90,7 +90,7 @@ def test_chat_session(repo, ui):
 def test_doctor_reports_setup(repo, ui):
     code, _ = run(repo, ui, ["doctor"], [], env={"GEMINI_API_KEY": "k" * 20})
     out = ui.out.getvalue()
-    assert code == 0 and "provider:    gemini" in out and "python -m pytest -q" in out
+    assert code == 0 and "provider:    gemini" in out and "-m pytest -q" in out
     assert "k" * 20 not in out
 
 
