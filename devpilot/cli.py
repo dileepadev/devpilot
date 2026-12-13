@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from typing import Callable, Sequence
@@ -10,9 +11,9 @@ from typing import Callable, Sequence
 from devpilot import __version__
 from devpilot.agent import Agent
 from devpilot.approval import Approver
-from devpilot.config import Config, ConfigError, load_config
+from devpilot.config import Config, ConfigError, all_providers, load_config
 from devpilot.http import HttpClient
-from devpilot.llm import ChatModel, LLMError, OpenAICompatibleClient
+from devpilot.llm import ChatModel, LLMError, make_client
 from devpilot.prompts import READ_ONLY_MODES, system_prompt, task_prompt
 from devpilot.tools import Registry
 from devpilot.tools.deploy import register_deploy_tools
@@ -31,15 +32,17 @@ EPILOG = """examples:
   devpilot deploy                   # why did the last deploy fail?
   devpilot commit --apply           # write a commit message for staged changes
   devpilot chat                     # interactive session with every tool
+  devpilot providers                # every model provider and whether its key is set
+  devpilot ask --model anthropic:claude-opus-5-5 "how does auth work?"
 """
 
 
 def _common(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("model and run options")
     g.add_argument("-C", "--repo", default=".", help="repository to work in (default: current directory)")
-    g.add_argument("--provider", help="gemini, openrouter, openai, github, ollama or custom")
-    g.add_argument("--model", help="model name (default depends on the provider)")
-    g.add_argument("--base-url", help="any OpenAI-compatible endpoint")
+    g.add_argument("--provider", help="any provider from 'devpilot providers', or custom")
+    g.add_argument("--model", help="model name, or provider:model such as groq:llama-3.3-70b-versatile")
+    g.add_argument("--base-url", help="any OpenAI-compatible (or, with DEVPILOT_API=anthropic, Anthropic) endpoint")
     g.add_argument("--max-steps", type=int, help="most tool-using turns per request (default 25)")
     g.add_argument("-y", "--yes", action="store_true",
                    help="approve edits and commands without asking (dangerous commands still ask)")
@@ -71,6 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     commit.add_argument("--apply", action="store_true", help="run git commit with the message (asks first)")
     add("chat", "interactive session with every tool")
     add("doctor", "check configuration and which integrations are available")
+    add("providers", "list the model providers you can use and whether each one's key is set")
+    add("models", "list the models the chosen provider offers")
     return parser
 
 
@@ -101,12 +106,12 @@ def build_agent(cfg: Config, mode: str, ui: UI, approver: Approver, *, http: Htt
                 model: ChatModel | None = None) -> tuple[Agent, list[str]]:
     http = http or HttpClient()
     registry = Registry()
-    RepoTools(cfg.repo, approver, cfg.test_command).register(registry)
+    RepoTools(cfg.repo, approver, cfg.test_command, secret_env=cfg.secret_env_vars).register(registry)
     integrations = register_deploy_tools(registry, cfg.integrations, http, cfg.repo)
     read_only = mode in READ_ONLY_MODES
     if read_only:
         registry = registry.without_risky()
-    model = model or OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http)
+    model = model or make_client(cfg, http)
     agent = Agent(model, registry, system_prompt(cfg.repo, integrations, read_only), ui=ui,
                   max_steps=cfg.max_steps, secrets=cfg.secrets())
     return agent, integrations
@@ -119,7 +124,7 @@ def _doctor(cfg: Config, ui: UI) -> int:
     lines = [
         f"devpilot {__version__}",
         f"repo:        {cfg.repo}",
-        f"provider:    {cfg.provider}",
+        f"provider:    {cfg.provider} ({cfg.api} API)",
         f"model:       {cfg.model}",
         f"endpoint:    {cfg.base_url}",
         f"api key:     {tick(bool(cfg.api_key))}",
@@ -129,6 +134,43 @@ def _doctor(cfg: Config, ui: UI) -> int:
         f"github ci:   {tick(i.github)}",
     ]
     ui.answer("\n".join(lines))
+    return 0
+
+
+def _providers(env: dict[str, str], ui: UI) -> int:
+    try:
+        providers = all_providers(env)
+    except ConfigError as e:
+        ui.error(str(e))
+        return 2
+    rows = [("provider", "key", "default model", "notes")]
+    for p in providers.values():
+        if p.key_env:
+            key = f"{p.key_env} " + ("set" if env.get(p.key_env, "").strip() else "not set")
+        else:
+            key = "none needed"
+        rows.append((p.name, key, p.default_model or "(choose one)", p.note))
+    rows.append(("custom", "DEVPILOT_API_KEY", "(choose one)", "any endpoint: set DEVPILOT_BASE_URL"))
+    widths = [max(len(r[i]) for r in rows) for i in range(3)]
+    lines = ["  ".join(r[i].ljust(widths[i]) for i in range(3)) + "  " + r[3] for r in rows]
+    ui.answer("\n".join(line.rstrip() for line in lines))
+    ui.info("Pick one with --provider NAME, --model NAME:MODEL or DEVPILOT_PROVIDER. Add your own in "
+            "a providers file; see the README.")
+    return 0
+
+
+def _models(cfg: Config, ui: UI, http: HttpClient | None) -> int:
+    client = make_client(cfg, http)
+    try:
+        names = client.list_models()
+    except LLMError as e:
+        ui.error(str(e))
+        return 1
+    if not names:
+        ui.answer(f"{cfg.provider} did not list any models.")
+        return 0
+    ui.answer("\n".join(("* " if n == cfg.model else "  ") + n for n in names))
+    ui.info(f"{len(names)} models from {cfg.provider}. * marks the one in use.")
     return 0
 
 
@@ -180,6 +222,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
 
     ui = ui or UI(verbose=getattr(args, "verbose", False))
     input_fn = input_fn or input
+    if args.command == "providers":
+        return _providers(dict(os.environ) if env is None else env, ui)
     try:
         cfg = load_config(repo=args.repo, provider=args.provider, model=args.model, base_url=args.base_url,
                           max_steps=args.max_steps, auto_approve=args.yes, env=env)
@@ -193,6 +237,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
 
     if args.command == "doctor":
         return _doctor(cfg, ui)
+    if args.command == "models":
+        return _models(cfg, ui, http)
 
     approver = Approver("auto" if args.yes else "ask", ui, input_fn=input_fn, interactive=interactive)
 

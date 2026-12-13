@@ -1,8 +1,14 @@
-"""A minimal client for any OpenAI-compatible chat-completions API.
+"""Model clients.
 
-Works with Gemini (OpenAI-compatible endpoint), OpenRouter, OpenAI,
-GitHub Models, Ollama, LM Studio, vLLM and anything else that speaks the
-same protocol with tool calling.
+:class:`OpenAICompatibleClient` speaks the OpenAI chat-completions protocol,
+which almost every provider offers: Gemini, OpenRouter, OpenAI, GitHub Models,
+Groq, Mistral, DeepSeek, Together, Fireworks, xAI, Cerebras, Hugging Face,
+Azure OpenAI, Ollama, LM Studio, vLLM, llama.cpp and more.
+
+:class:`AnthropicClient` speaks Anthropic's Messages API. The agent keeps its
+conversation in the OpenAI message format, and this client converts it.
+
+:func:`make_client` picks the right one for a :class:`~devpilot.config.Config`.
 """
 
 from __future__ import annotations
@@ -35,15 +41,23 @@ class AssistantMessage:
     content: str | None
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
+    # The provider's own content blocks, when a client needs them back unchanged
+    # on the next request (Anthropic's thinking blocks). Never shown to anyone.
+    raw_blocks: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         msg: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
+        if self.raw_blocks is not None:
+            msg[RAW_BLOCKS_KEY] = self.raw_blocks
         if self.tool_calls:
             msg["tool_calls"] = [
                 {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}}
                 for c in self.tool_calls
             ]
         return msg
+
+
+RAW_BLOCKS_KEY = "_anthropic_blocks"
 
 
 class ChatModel(Protocol):
@@ -57,6 +71,49 @@ class LLMError(Exception):
     pass
 
 
+def _retry_delay(resp_headers: dict[str, str], attempt: int) -> float:
+    retry_after = resp_headers.get("retry-after", "")
+    delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 2 ** attempt
+    return min(delay, 30)
+
+
+def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: dict[str, Any]) -> Any:
+    """POST with retries on network errors, rate limits and server errors."""
+    attempt = 0
+    while True:
+        try:
+            resp = client.http.request("POST", url, headers=headers, json_body=payload, timeout=client.timeout)
+        except HttpError as e:
+            if attempt < client.max_retries:
+                attempt += 1
+                client._sleep(min(2 ** attempt, 20))
+                continue
+            hint = " Is Ollama running?" if ":11434" in client.base_url else ""
+            raise LLMError(f"Could not reach the model at {client.base_url}.{hint} ({e})") from e
+        if resp.status in (429, 500, 502, 503, 504, 529) and attempt < client.max_retries:
+            attempt += 1
+            client._sleep(_retry_delay(resp.headers, attempt))
+            continue
+        try:
+            raise_for_status(resp)
+        except HttpError as e:
+            raise LLMError(f"The model provider returned an error. {e}") from e
+        return resp.json()
+
+
+def _model_ids(data: Any) -> list[str]:
+    items = data.get("data") if isinstance(data, dict) else data
+    if isinstance(data, dict) and items is None:
+        items = data.get("models")
+    ids = []
+    for item in items or []:
+        if isinstance(item, dict):
+            ids.append(str(item.get("id") or item.get("name") or ""))
+        elif isinstance(item, str):
+            ids.append(item)
+    return sorted(i for i in ids if i)
+
+
 class OpenAICompatibleClient:
     def __init__(
         self,
@@ -65,6 +122,7 @@ class OpenAICompatibleClient:
         api_key: str | None = None,
         *,
         http: HttpClient | None = None,
+        auth: str = "bearer",
         temperature: float = 0.2,
         timeout: float = 120.0,
         max_retries: int = 3,
@@ -74,44 +132,39 @@ class OpenAICompatibleClient:
         self.model = model
         self.api_key = api_key
         self.http = http or HttpClient()
+        self.auth = auth
         self.temperature = temperature
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
 
+    def _headers(self) -> dict[str, str]:
+        if not self.api_key:
+            return {}
+        if self.auth == "api-key":  # Azure OpenAI
+            return {"api-key": self.api_key}
+        return {"Authorization": f"Bearer {self.api_key}"}
+
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AssistantMessage:
-        payload: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": self.temperature}
+        payload: dict[str, Any] = {"model": self.model, "messages": _openai_messages(messages),
+                                   "temperature": self.temperature}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        return parse_completion(_post_with_retries(self, f"{self.base_url}/chat/completions", self._headers(),
+                                                   payload))
 
-        attempt = 0
-        while True:
-            try:
-                resp = self.http.request(
-                    "POST", f"{self.base_url}/chat/completions", headers=headers, json_body=payload,
-                    timeout=self.timeout,
-                )
-            except HttpError as e:
-                if attempt < self.max_retries:
-                    attempt += 1
-                    self._sleep(min(2 ** attempt, 20))
-                    continue
-                hint = " Is Ollama running?" if ":11434" in self.base_url else ""
-                raise LLMError(f"Could not reach the model at {self.base_url}.{hint} ({e})") from e
+    def list_models(self) -> list[str]:
+        try:
+            return _model_ids(self.http.get_json(f"{self.base_url}/models", headers=self._headers(),
+                                                 timeout=self.timeout))
+        except HttpError as e:
+            raise LLMError(f"Could not list models at {self.base_url}. {e}") from e
 
-            if resp.status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                attempt += 1
-                retry_after = resp.headers.get("retry-after", "")
-                delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 2 ** attempt
-                self._sleep(min(delay, 30))
-                continue
-            try:
-                raise_for_status(resp)
-            except HttpError as e:
-                raise LLMError(f"The model provider returned an error. {e}") from e
-            return parse_completion(resp.json())
+
+def _openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop keys that only another client understands."""
+    return [{k: v for k, v in m.items() if k != RAW_BLOCKS_KEY} for m in messages]
 
 
 def parse_completion(data: Any) -> AssistantMessage:
@@ -130,3 +183,144 @@ def parse_completion(data: Any) -> AssistantMessage:
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
     usage = {k: v for k, v in (data.get("usage") or {}).items() if isinstance(v, int)}
     return AssistantMessage(content=content, tool_calls=calls, usage=usage)
+
+
+# --------------------------------------------------------------- Anthropic
+ANTHROPIC_VERSION = "2023-06-01"
+
+
+class AnthropicClient:
+    """Anthropic's Messages API, with tool use.
+
+    Sends no sampling parameters: current Claude models choose their own and
+    reject ``temperature``. Thinking blocks come back in ``raw_blocks`` and are
+    sent back unchanged on the next turn, as the API requires during tool use.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str | None = None,
+        *,
+        http: HttpClient | None = None,
+        max_tokens: int = 16000,
+        timeout: float = 300.0,
+        max_retries: int = 3,
+        sleep=time.sleep,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.http = http or HttpClient()
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self._sleep = sleep
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"anthropic-version": ANTHROPIC_VERSION}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        return headers
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AssistantMessage:
+        system, converted = to_anthropic_messages(messages)
+        payload: dict[str, Any] = {"model": self.model, "max_tokens": self.max_tokens, "messages": converted}
+        if system:
+            payload["system"] = system
+        if tools:
+            payload["tools"] = to_anthropic_tools(tools)
+        return parse_anthropic(_post_with_retries(self, f"{self.base_url}/messages", self._headers(), payload))
+
+    def list_models(self) -> list[str]:
+        try:
+            return _model_ids(self.http.get_json(f"{self.base_url}/models", params={"limit": 1000},
+                                                 headers=self._headers(), timeout=self.timeout))
+        except HttpError as e:
+            raise LLMError(f"Could not list models at {self.base_url}. {e}") from e
+
+
+def to_anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for t in tools:
+        fn = t.get("function", t)
+        out.append({"name": fn["name"], "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}}})
+    return out
+
+
+def _tool_input(arguments: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(arguments or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Convert OpenAI-format messages to (system, Anthropic messages).
+
+    Tool results become ``tool_result`` blocks, and results that follow one
+    another share one user turn, as the API expects.
+    """
+    system_parts: list[str] = []
+    out: list[dict[str, Any]] = []
+
+    def add(role: str, blocks: list[dict[str, Any]]) -> None:
+        if out and out[-1]["role"] == role:
+            out[-1]["content"].extend(blocks)
+        else:
+            out.append({"role": role, "content": list(blocks)})
+
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content") or ""
+        if role == "system":
+            system_parts.append(content)
+        elif role == "user":
+            if content:
+                add("user", [{"type": "text", "text": content}])
+        elif role == "tool":
+            add("user", [{"type": "tool_result", "tool_use_id": m.get("tool_call_id", ""),
+                          "content": content or "(no output)"}])
+        elif role == "assistant":
+            if m.get(RAW_BLOCKS_KEY) is not None:
+                blocks = list(m[RAW_BLOCKS_KEY])
+            else:
+                blocks = [{"type": "text", "text": content}] if content else []
+                for c in m.get("tool_calls") or []:
+                    fn = c.get("function") or {}
+                    blocks.append({"type": "tool_use", "id": c.get("id", ""), "name": fn.get("name", ""),
+                                   "input": _tool_input(fn.get("arguments"))})
+            if blocks:
+                add("assistant", blocks)
+    return "\n\n".join(p for p in system_parts if p), out
+
+
+def parse_anthropic(data: Any) -> AssistantMessage:
+    if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+        raise LLMError(f"Unexpected response from Anthropic: {str(data)[:300]}")
+    texts: list[str] = []
+    calls: list[ToolCall] = []
+    for block in data["content"]:
+        if block.get("type") == "text":
+            texts.append(block.get("text", ""))
+        elif block.get("type") == "tool_use":
+            calls.append(ToolCall(id=block.get("id", ""), name=block.get("name", ""),
+                                  arguments=json.dumps(block.get("input") or {})))
+    content = "".join(texts)
+    if data.get("stop_reason") == "refusal" and not calls:
+        content = content or "The model declined to answer this request."
+    raw_usage = data.get("usage") or {}
+    usage = {k: v for k, v in raw_usage.items() if isinstance(v, int)}
+    if "input_tokens" in usage or "output_tokens" in usage:
+        usage["total_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+    return AssistantMessage(content=content or None, tool_calls=calls, usage=usage, raw_blocks=data["content"])
+
+
+def make_client(cfg: Any, http: HttpClient | None = None) -> OpenAICompatibleClient | AnthropicClient:
+    """Build the client that matches the configured provider's protocol."""
+    if getattr(cfg, "api", "openai") == "anthropic":
+        return AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http)
+    return OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http, auth=getattr(cfg, "auth", "bearer"))

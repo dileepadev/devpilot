@@ -11,7 +11,7 @@ Before starting a task, read the [README](README.md) and the GitHub issue you ar
 - Read-only modes (`ask`, `explain`, `plan`, `review`, `deploy`, `commit`) must never get risky tools.
 - File tools stay inside the repository root and never read secret files. Tool output is redacted before it reaches the model or the terminal.
 - New dangerous command patterns go in `DANGEROUS_PATTERNS`, with a test.
-- Keep it simple: one OpenAI-compatible client for every provider, small typed functions, no global mutable state.
+- Keep it simple: one OpenAI-compatible client for every provider that speaks that protocol, plus the native Anthropic client in `devpilot/llm.py`; small typed functions, no global mutable state. Add a provider as a preset in `devpilot/config.py`, not as a new client.
 - Every Markdown file must pass [markdownlint](https://github.com/DavidAnson/markdownlint) with no warnings, using the repo config `.markdownlint.jsonc` (default rules, with MD013 line length off). Fix the content instead of disabling rules. Write placeholders as `[placeholder]` or in backticks, never as bare `<placeholder>` (MD033).
 - The only exception is a one-line file that can't be fixed, such as `CLAUDE.md` (just `@AGENTS.md`): it may use `<!-- markdownlint-disable-next-line <rule> -->` for that one rule. Never disable a rule for a whole file or folder, and don't turn off more rules in `.markdownlint.jsonc`.
 

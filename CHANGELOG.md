@@ -13,6 +13,11 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ## [Unreleased]
 
+### Added - Unreleased
+
+- Model choice from any provider: 18 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
+- `devpilot providers` lists every provider and whether its key is set; `devpilot models` lists the models a provider offers (fixes #28)
+
 ### Fixed - Unreleased
 
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)

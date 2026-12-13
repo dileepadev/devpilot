@@ -22,23 +22,62 @@ devpilot --help
 
 ## Choose a model
 
-Set one key. devpilot picks the first provider it finds, in this order: Gemini, OpenRouter, OpenAI. With no key at all it uses a local Ollama.
-
-| Provider | Set | Default model |
-| --- | --- | --- |
-| Gemini (free tier) | `GEMINI_API_KEY` | `gemini-2.5-flash` |
-| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` |
-| OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` |
-| GitHub Models | `GITHUB_TOKEN` and `--provider github` | `openai/gpt-4.1-mini` |
-| Ollama (local) | nothing, just run Ollama | `qwen2.5-coder:7b` |
-| Anything else | `DEVPILOT_BASE_URL` and `DEVPILOT_API_KEY` | set `DEVPILOT_MODEL` |
-
-Override per run with `--provider`, `--model` and `--base-url`, or with `DEVPILOT_PROVIDER` and `DEVPILOT_MODEL`. Pick a model that supports tool calling.
+devpilot works with any model provider. Set one key and it picks the first provider it finds, in this order: Gemini, OpenRouter, OpenAI, Anthropic, Groq, Mistral, DeepSeek, Together, Fireworks, xAI, Cerebras. With no key at all it uses a local Ollama.
 
 ```bash
 export GEMINI_API_KEY=...        # https://aistudio.google.com/apikey
 devpilot doctor                  # shows the provider, model, test command and integrations
+devpilot providers               # every provider, its key variable and whether the key is set
+devpilot models                  # the models the chosen provider offers
 ```
+
+| Provider | Key | Default model |
+| --- | --- | --- |
+| Gemini (free tier) | `GEMINI_API_KEY` | `gemini-2.5-flash` |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| Anthropic (native Messages API) | `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
+| GitHub Models | `GITHUB_TOKEN` and `--provider github` | `openai/gpt-4.1-mini` |
+| Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
+| Mistral | `MISTRAL_API_KEY` | `mistral-large-latest` |
+| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-chat` |
+| Together AI | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
+| Fireworks AI | `FIREWORKS_API_KEY` | `accounts/fireworks/models/llama-v3p3-70b-instruct` |
+| xAI | `XAI_API_KEY` | `grok-4` |
+| Cerebras | `CEREBRAS_API_KEY` | `llama-3.3-70b` |
+| Hugging Face | `HF_TOKEN` and `--provider huggingface` | `openai/gpt-oss-120b` |
+| Azure OpenAI | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` and `--provider azure` | your deployment, in `AZURE_OPENAI_DEPLOYMENT` |
+| Ollama (local) | nothing, just run Ollama | `qwen2.5-coder:7b` |
+| LM Studio, vLLM, llama.cpp (local) | `--provider lmstudio`, `vllm` or `llamacpp` | pick with `--model` |
+| Anything else | `DEVPILOT_BASE_URL` and `DEVPILOT_API_KEY` | set `DEVPILOT_MODEL` |
+
+Default models change often; `devpilot models` shows what your key can use today. Pick a model that supports tool calling.
+
+### Pick a provider and model
+
+- **One run:** `--model groq:llama-3.3-70b-versatile` names the provider and the model together. `--provider` and `--model` also work on their own.
+- **Every run:** set `DEVPILOT_MODEL=anthropic:claude-opus-5-5`, or `DEVPILOT_PROVIDER` and `DEVPILOT_MODEL`.
+- **Any other endpoint:** set `DEVPILOT_BASE_URL` (and `DEVPILOT_API_KEY` if it needs one). It speaks the OpenAI chat-completions protocol by default; set `DEVPILOT_API=anthropic` for an endpoint that speaks Anthropic's Messages API, and `DEVPILOT_AUTH=api-key` for one that wants an `api-key` header.
+- `DEVPILOT_API_KEY` overrides the provider's own key variable when both are set.
+
+### Add your own providers
+
+Save named endpoints in `~/.config/devpilot/providers.json` (or the path in `DEVPILOT_PROVIDERS_FILE`):
+
+```json
+{
+  "providers": {
+    "work-gateway": {
+      "base_url": "https://llm.example.com/v1",
+      "key_env": "WORK_LLM_KEY",
+      "model": "coder-large",
+      "note": "company gateway"
+    }
+  }
+}
+```
+
+Then run `devpilot ask --model work-gateway:coder-xl "..."`. Each entry takes `base_url` and, optionally, `key_env`, `model`, `api` (`openai` or `anthropic`), `auth` (`bearer` or `api-key`) and `note`. The file names the environment variable that holds the key and never the key itself: devpilot refuses an entry with a key in it. It is read only from your own config folder, never from the repository you are working in, so a cloned repo can't send your key somewhere else. Built-in names can't be replaced.
 
 ## Use it
 
@@ -100,7 +139,8 @@ Put a `.devpilot.md` (or `AGENTS.md` / `CLAUDE.md`) in a repo to give the agent 
 devpilot/
   cli.py          commands and the chat loop
   agent.py        the tool loop: model -> tool calls -> results -> model, with a step limit
-  llm.py          OpenAI-compatible chat-completions client with retries
+  config.py       providers, keys and settings from the environment
+  llm.py          OpenAI-compatible and Anthropic clients with retries
   approval.py     confirmation gate and the dangerous-command list
   prompts.py      system prompt and the prompt for each mode
   tools/repo.py   project_info, list_files, read_file, search_code, git, edit_file, write_file, run_tests, run_command

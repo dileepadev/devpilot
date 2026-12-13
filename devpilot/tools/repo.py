@@ -49,8 +49,9 @@ def is_secret_file(path: Path) -> bool:
 
 class RepoTools:
     def __init__(self, root: Path, approver: Approver, test_command: str | None = None,
-                 command_timeout: int = 180):
+                 command_timeout: int = 180, secret_env: list[str] | None = None):
         self.root = Path(root).resolve()
+        self.secret_env = set(SECRET_ENV_VARS) | set(secret_env or [])
         self.approver = approver
         self.test_command = test_command
         self.command_timeout = command_timeout
@@ -66,7 +67,7 @@ class RepoTools:
         return str(p.relative_to(self.root)) if p != self.root else "."
 
     def _safe_env(self) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV_VARS}
+        env = {k: v for k, v in os.environ.items() if k not in self.secret_env}
         env.setdefault("CI", "1")  # keeps test runners and package managers non-interactive
         return env
 
