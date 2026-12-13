@@ -1,0 +1,269 @@
+"""Command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from typing import Callable, Sequence
+
+from devpilot import __version__
+from devpilot.agent import Agent
+from devpilot.approval import Approver
+from devpilot.config import Config, ConfigError, load_config
+from devpilot.http import HttpClient
+from devpilot.llm import ChatModel, LLMError, OpenAICompatibleClient
+from devpilot.prompts import READ_ONLY_MODES, system_prompt, task_prompt
+from devpilot.tools import Registry
+from devpilot.tools.deploy import register_deploy_tools
+from devpilot.tools.repo import RepoTools
+from devpilot.ui import UI
+
+MAX_DIFF_CHARS = 60_000
+
+EPILOG = """examples:
+  devpilot ask "where do we validate the signup form?"
+  devpilot explain src/lib/auth.ts
+  devpilot plan "add rate limiting to the /api/chat route"
+  devpilot fix                      # run the tests and fix what fails
+  devpilot fix "login returns 500 when the email has a plus sign"
+  devpilot review --base main       # review your branch before opening a PR
+  devpilot deploy                   # why did the last deploy fail?
+  devpilot commit --apply           # write a commit message for staged changes
+  devpilot chat                     # interactive session with every tool
+"""
+
+
+def _common(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("model and run options")
+    g.add_argument("-C", "--repo", default=".", help="repository to work in (default: current directory)")
+    g.add_argument("--provider", help="gemini, openrouter, openai, github, ollama or custom")
+    g.add_argument("--model", help="model name (default depends on the provider)")
+    g.add_argument("--base-url", help="any OpenAI-compatible endpoint")
+    g.add_argument("--max-steps", type=int, help="most tool-using turns per request (default 25)")
+    g.add_argument("-y", "--yes", action="store_true",
+                   help="approve edits and commands without asking (dangerous commands still ask)")
+    g.add_argument("-v", "--verbose", action="store_true", help="show tool output as it runs")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="devpilot", description="A software engineering agent for your terminal: repo assistant, "
+        "fixer, reviewer and deploy doctor.", epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"devpilot {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add(name: str, help_: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help_, description=help_)
+        _common(p)
+        return p
+
+    add("ask", "answer a question about the codebase (read-only)").add_argument("question", nargs="+")
+    add("explain", "explain a file, folder or concept (read-only)").add_argument("target", nargs="+")
+    add("plan", "plan a change without editing anything").add_argument("task", nargs="+")
+    add("fix", "fix a bug, or run the tests and fix failures").add_argument("problem", nargs="*")
+    review = add("review", "review your git changes like a senior engineer")
+    review.add_argument("--staged", action="store_true", help="review only staged changes")
+    review.add_argument("--base", help="review everything since this branch or commit, e.g. main")
+    add("deploy", "diagnose Vercel, Supabase and CI failures and map them to code").add_argument(
+        "focus", nargs="*", help="optional focus, e.g. 'production 500s on /api/chat'")
+    commit = add("commit", "write a commit message for staged changes")
+    commit.add_argument("--apply", action="store_true", help="run git commit with the message (asks first)")
+    add("chat", "interactive session with every tool")
+    add("doctor", "check configuration and which integrations are available")
+    return parser
+
+
+def _git(cfg: Config, *args: str) -> str:
+    proc = subprocess.run(["git", "--no-pager", *args], cwd=cfg.repo, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ConfigError(proc.stderr.strip() or f"git {' '.join(args)} failed")
+    return proc.stdout
+
+
+def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
+    if staged:
+        rng, label = ["--staged"], "staged changes"
+    elif base:
+        rng, label = [f"{base}...HEAD"], f"changes since {base}"
+    else:
+        rng, label = ["HEAD"], "uncommitted changes"
+    diff = _git(cfg, "diff", *rng)
+    if not diff.strip():
+        return ""
+    stat = _git(cfg, "diff", "--stat", *rng)
+    if len(diff) > MAX_DIFF_CHARS:
+        diff = diff[:MAX_DIFF_CHARS] + "\n… (diff cut; use the git tool to read the rest)"
+    return f"Here are the {label}:\n\n{stat}\n```diff\n{diff}\n```"
+
+
+def build_agent(cfg: Config, mode: str, ui: UI, approver: Approver, *, http: HttpClient | None = None,
+                model: ChatModel | None = None) -> tuple[Agent, list[str]]:
+    http = http or HttpClient()
+    registry = Registry()
+    RepoTools(cfg.repo, approver, cfg.test_command).register(registry)
+    integrations = register_deploy_tools(registry, cfg.integrations, http, cfg.repo)
+    read_only = mode in READ_ONLY_MODES
+    if read_only:
+        registry = registry.without_risky()
+    model = model or OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http)
+    agent = Agent(model, registry, system_prompt(cfg.repo, integrations, read_only), ui=ui,
+                  max_steps=cfg.max_steps, secrets=cfg.secrets())
+    return agent, integrations
+
+
+def _doctor(cfg: Config, ui: UI) -> int:
+    i = cfg.integrations
+    tick = lambda ok: ui.green("yes") if ok else ui.yellow("no")  # noqa: E731
+    repo_tools = RepoTools(cfg.repo, Approver("deny", ui))
+    lines = [
+        f"devpilot {__version__}",
+        f"repo:        {cfg.repo}",
+        f"provider:    {cfg.provider}",
+        f"model:       {cfg.model}",
+        f"endpoint:    {cfg.base_url}",
+        f"api key:     {tick(bool(cfg.api_key))}",
+        f"test cmd:    {repo_tools.detect_test_command() or 'not detected (set DEVPILOT_TEST_CMD)'}",
+        f"vercel:      {tick(i.vercel)}" + (f" (team {i.vercel_team_id})" if i.vercel_team_id else ""),
+        f"supabase:    {tick(i.supabase)}" + (f" (project {i.supabase_project_ref})" if i.supabase else ""),
+        f"github ci:   {tick(i.github)}",
+    ]
+    ui.answer("\n".join(lines))
+    return 0
+
+
+def _chat(agent: Agent, ui: UI, input_fn: Callable[[str], str]) -> int:
+    try:
+        import readline  # noqa: F401  (arrow keys and history)
+    except ImportError:
+        pass
+    ui.info("devpilot chat. Type /help for commands, /exit to leave.")
+    while True:
+        try:
+            line = input_fn(ui.bold("you › ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            ui.answer("")
+            return 0
+        if not line:
+            continue
+        if line in ("/exit", "/quit"):
+            return 0
+        if line == "/help":
+            ui.answer("/reset  start a new conversation\n/tools  list tools\n/exit   leave")
+            continue
+        if line == "/reset":
+            agent.reset()
+            ui.info("Conversation cleared.")
+            continue
+        if line == "/tools":
+            ui.answer(", ".join(agent.registry.names()))
+            continue
+        try:
+            result = agent.run(task_prompt("chat", line))
+        except LLMError as e:
+            ui.error(str(e))
+            continue
+        except KeyboardInterrupt:
+            ui.warn("Interrupted.")
+            continue
+        ui.answer("\n" + ui.bold("devpilot › ") + result.answer + "\n")
+
+
+def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, http: HttpClient | None = None,
+         ui: UI | None = None, input_fn: Callable[[str], str] | None = None, env: dict[str, str] | None = None,
+         interactive: bool | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    ui = ui or UI(verbose=getattr(args, "verbose", False))
+    input_fn = input_fn or input
+    try:
+        cfg = load_config(repo=args.repo, provider=args.provider, model=args.model, base_url=args.base_url,
+                          max_steps=args.max_steps, auto_approve=args.yes, env=env)
+    except ConfigError as e:
+        if args.command == "doctor":
+            ui.error(f"Configuration problem: {e}")
+            return 2
+        ui.error(str(e))
+        ui.info("Run 'devpilot doctor' to check your setup. See README for provider settings.")
+        return 2
+
+    if args.command == "doctor":
+        return _doctor(cfg, ui)
+
+    approver = Approver("auto" if args.yes else "ask", ui, input_fn=input_fn, interactive=interactive)
+
+    command = args.command
+    mode = command
+    text = ""
+    try:
+        if command == "ask":
+            text = " ".join(args.question)
+        elif command == "explain":
+            text = " ".join(args.target)
+        elif command == "plan":
+            text = " ".join(args.task)
+        elif command == "fix":
+            text = " ".join(args.problem)
+            if not text:
+                mode = "fix_tests"
+        elif command == "review":
+            text = _diff_input(cfg, args.staged, args.base)
+            if not text:
+                ui.answer("There are no changes to review.")
+                return 0
+        elif command == "deploy":
+            text = " ".join(args.focus) or "Find out whether anything is broken right now and why."
+        elif command == "commit":
+            text = _diff_input(cfg, staged=True, base=None)
+            if not text:
+                ui.answer("Nothing is staged. Stage changes with 'git add' first.")
+                return 1
+    except ConfigError as e:
+        ui.error(str(e))
+        return 1
+
+    agent, integrations = build_agent(cfg, mode, ui, approver, http=http, model=model)
+    ui.info(f"devpilot · {cfg.provider}/{cfg.model} · {cfg.repo}")
+
+    if command == "deploy" and not integrations:
+        ui.warn("No deploy integrations are set up. Set VERCEL_TOKEN, SUPABASE_ACCESS_TOKEN with "
+                "SUPABASE_PROJECT_REF, or GITHUB_TOKEN, then try again.")
+        return 2
+
+    if command == "chat":
+        return _chat(agent, ui, input_fn)
+
+    try:
+        result = agent.run(task_prompt(mode, text))
+    except LLMError as e:
+        ui.error(str(e))
+        return 1
+    except KeyboardInterrupt:
+        ui.warn("Interrupted.")
+        return 130
+
+    ui.answer(result.answer)
+    if result.hit_step_limit:
+        ui.warn(f"Stopped at the step limit ({cfg.max_steps}). Use --max-steps to allow more.")
+    if result.usage.get("total_tokens"):
+        ui.info(f"{result.steps} steps · {result.usage['total_tokens']} tokens")
+
+    if command == "commit" and args.apply:
+        message = result.answer.strip().strip("`").strip()
+        ok, reason = approver.confirm("git_commit", "commit the staged changes with this message", message)
+        if not ok:
+            ui.warn(reason)
+            return 1
+        proc = subprocess.run(["git", "commit", "-F", "-"], cwd=cfg.repo, input=message, text=True,
+                              capture_output=True)
+        ui.answer(proc.stdout.strip() or proc.stderr.strip())
+        return proc.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
