@@ -13,22 +13,29 @@ from typing import Callable
 
 from devpilot.ui import UI
 
+# `git`, then any global options such as `-C path`, `-c key=value` or `--no-pager`, then the subcommand.
+# A separate option value never starts with `-`, so each option parses one way and matching stays fast.
+_VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|-][^\s;&|]*)"
+_GIT = rf"\bgit(?:\s+(?:-[Cc]\s+{_VALUE}|--(?:git-dir|work-tree|namespace)\s+{_VALUE}|-{{1,2}}[a-zA-Z][\w-]*(?:=[^\s;&|]*)?))*\s+"
+_SAME_COMMAND = r"[^;&|]*"  # the rest of one command, up to ; & or |
+
 DANGEROUS_PATTERNS = [
-    r"\brm\s+-[a-zA-Z]*[rf]",          # rm -rf, rm -f, rm -r
+    rf"\brm\b{_SAME_COMMAND}\s(?:-[a-zA-Z]*[rf]|--(?:recursive|force)\b)",  # rm -rf, rm app -r, rm --force
     r"\bsudo\b",
-    r"\bgit\s+push\b",
-    r"\bgit\s+reset\s+--hard\b",
-    r"\bgit\s+clean\s+-[a-zA-Z]*f",
-    r"\bgit\s+checkout\s+--\s",
-    r"\bgit\s+branch\s+-D\b",
+    _GIT + r"push\b",
+    _GIT + rf"reset\b{_SAME_COMMAND}\s--hard\b",
+    _GIT + rf"clean\b{_SAME_COMMAND}\s(?:-[a-zA-Z]*f|--force\b)",
+    _GIT + rf"checkout\b{_SAME_COMMAND}\s--(?:\s|$)",
+    _GIT + rf"branch\b{_SAME_COMMAND}\s(?:-[a-zA-Z]*D|--delete\b)",
     r"\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b",
     r"\bmkfs\b",
     r"\bdd\s+if=",
     r"\bchmod\s+-R\b",
     r"\bchown\s+-R\b",
     r">\s*/dev/sd",
-    r"\b(vercel|supabase)\s+.*\b(deploy|--prod|db\s+reset|db\s+push)\b",
-    r"\bnpm\s+publish\b",
+    rf"\b(vercel|netlify|supabase)\b{_SAME_COMMAND}?(?:\s--(?:prod|target[=\s]+production)\b|\b(?:deploy|promote|rollback)\b|\bdb\s+(?:reset|push)\b)",
+    rf"\bgh\b{_SAME_COMMAND}?\s(?:create|merge|comment|review|close|reopen|edit|delete|upload|api)\b",  # posts to GitHub
+    rf"\b(npm|pnpm|yarn|cargo|poetry|uv)\b{_SAME_COMMAND}\spublish\b",
     r"\btwine\s+upload\b",
     r"\bdrop\s+(table|database|schema)\b",
 ]
