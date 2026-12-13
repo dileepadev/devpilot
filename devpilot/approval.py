@@ -1,0 +1,94 @@
+"""The confirmation gate in front of every risky tool.
+
+Anything that changes files or runs code asks first. ``--yes`` approves
+routine actions, but commands that match DANGEROUS_PATTERNS still ask a
+person, and are refused when nobody is at the terminal.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from typing import Callable
+
+from devpilot.ui import UI
+
+DANGEROUS_PATTERNS = [
+    r"\brm\s+-[a-zA-Z]*[rf]",          # rm -rf, rm -f, rm -r
+    r"\bsudo\b",
+    r"\bgit\s+push\b",
+    r"\bgit\s+reset\s+--hard\b",
+    r"\bgit\s+clean\s+-[a-zA-Z]*f",
+    r"\bgit\s+checkout\s+--\s",
+    r"\bgit\s+branch\s+-D\b",
+    r"\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b",
+    r"\bmkfs\b",
+    r"\bdd\s+if=",
+    r"\bchmod\s+-R\b",
+    r"\bchown\s+-R\b",
+    r">\s*/dev/sd",
+    r"\b(vercel|supabase)\s+.*\b(deploy|--prod|db\s+reset|db\s+push)\b",
+    r"\bnpm\s+publish\b",
+    r"\btwine\s+upload\b",
+    r"\bdrop\s+(table|database|schema)\b",
+]
+
+
+def is_dangerous(command: str) -> bool:
+    return any(re.search(p, command, re.IGNORECASE) for p in DANGEROUS_PATTERNS)
+
+
+class Approver:
+    """Decides whether a risky action may run.
+
+    mode:
+      "ask"  - prompt at the terminal (y / n / a = always for this tool)
+      "auto" - approve routine actions; dangerous ones still prompt
+      "deny" - refuse every risky action (read-only runs)
+    """
+
+    def __init__(self, mode: str = "ask", ui: UI | None = None,
+                 input_fn: Callable[[str], str] | None = None, interactive: bool | None = None):
+        if mode not in {"ask", "auto", "deny"}:
+            raise ValueError(f"unknown approval mode: {mode}")
+        self.mode = mode
+        self.ui = ui or UI()
+        self.input_fn = input_fn or input
+        self.interactive = sys.stdin.isatty() if interactive is None else interactive
+        self.always: set[str] = set()
+
+    def confirm(self, tool: str, action: str, preview: str = "", dangerous: bool = False) -> tuple[bool, str]:
+        """Return (approved, reason)."""
+        if self.mode == "deny":
+            return False, "This run is read-only, so the action was not performed."
+        if not dangerous and (self.mode == "auto" or tool in self.always):
+            return True, ""
+        if not self.interactive:
+            why = "it looks destructive" if dangerous else "nobody is at the terminal to approve it"
+            return False, f"The action was refused because {why}. Rerun interactively to approve it."
+
+        err = self.ui.err
+        print("", file=err)
+        label = self.ui.red("DANGEROUS ") if dangerous else ""
+        print(self.ui.bold(f"{label}devpilot wants to {action}"), file=err)
+        if preview:
+            print(self.ui.diff(preview), file=err)
+        choices = "[y]es / [n]o" if dangerous else "[y]es / [n]o / [a]lways for this tool"
+        while True:
+            try:
+                answer = self.input_fn(f"Allow? {choices}: ").strip().lower()
+            except EOFError:
+                answer = "n"
+            if answer in {"y", "yes"}:
+                return True, ""
+            if answer in {"a", "always"} and not dangerous:
+                self.always.add(tool)
+                return True, ""
+            if answer in {"n", "no", ""}:
+                note = ""
+                try:
+                    note = self.input_fn("Anything to tell the agent instead? (enter to skip): ").strip()
+                except EOFError:
+                    pass
+                msg = "The user declined this action."
+                return False, f"{msg} They said: {note}" if note else msg
