@@ -30,6 +30,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 - Tests and CodeQL run on pushes to `dev` as well as `main`, and Dependabot opens its updates against `dev` (refs #27)
 - CI runs markdownlint on every Markdown file with the repo config (refs #17)
+- The README covers every command with an example, what devpilot never does without asking, approval modes, all providers and every deploy integration with its token, and a test checks that each command in it parses (fixes #17)
 
 ## [v0.1.0] - Work in progress
 

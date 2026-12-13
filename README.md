@@ -4,12 +4,21 @@ A software engineering agent for your terminal. One CLI that:
 
 - **answers questions about any codebase** by searching and reading the code itself, with `path:line` references
 - **fixes bugs**: runs your tests, finds the root cause, edits the code and re-runs the tests to prove it
-- **reviews your changes** before you open a PR, like a strict senior engineer
+- **reviews your changes** before you open a PR, and **reviews GitHub pull requests** from their diff and checks
 - **plans and explains**: implementation plans and walkthroughs, without touching a file
-- **diagnoses deployments**: reads failing Vercel builds and runtime errors, Supabase health and logs, and failing GitHub Actions runs, then maps each error back to the code that caused it
+- **diagnoses deployments**: reads failing Vercel and Netlify deploys, Supabase health and logs, failing GitHub Actions runs and Sentry errors, then maps each error back to the code that caused it, once or in watch mode
 - **writes commit messages** for your staged changes
 
-It works with any OpenAI-compatible model: Gemini (free tier), OpenRouter, OpenAI, GitHub Models, Ollama, LM Studio or vLLM. It has no runtime dependencies beyond Python 3.10+.
+It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI, Anthropic, GitHub Models, Groq, Mistral and more, Azure OpenAI, local Ollama, LM Studio or vLLM, or any OpenAI-compatible endpoint. It needs only Python 3.10 or newer, with no other dependencies.
+
+What it never does without asking you first:
+
+- edit or create a file, run your tests or run any other command
+- run a destructive command (`rm -rf`, `git push`, `sudo`, deploys and similar), even with `--yes`
+- post anything to GitHub, even with `--yes`
+- change a deployment: every deploy tool only reads, so it never redeploys, rolls back or changes settings
+
+It never reads `.env` files or keys, and it masks secrets before anything reaches the model.
 
 ## Install
 
@@ -18,7 +27,10 @@ git clone https://github.com/dileepadev/devpilot.git
 cd devpilot
 pip install -e .            # or: pipx install -e .
 devpilot --help
+devpilot --version
 ```
+
+You need Python 3.10 or newer and `git`. Every command takes `--help`.
 
 ## Choose a model
 
@@ -114,8 +126,8 @@ Each integration turns on when its variables are set. Tokens are read from the e
 
 | Integration | Variables | Where to get them |
 | --- | --- | --- |
-| Vercel | `VERCEL_TOKEN`, optional `VERCEL_TEAM_ID`, `VERCEL_PROJECT` | Vercel account settings, Tokens |
-| Supabase | `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` | Supabase account, Access Tokens; the ref is in the project URL |
+| Vercel | `VERCEL_TOKEN`, optional `VERCEL_TEAM_ID`, `VERCEL_PROJECT` | Vercel account settings, Tokens; scope it to the team that owns the project |
+| Supabase | `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` | Supabase account, Access Tokens; the ref is in the project URL. These tokens reach your whole account, so keep them on your own machine |
 | Netlify | `NETLIFY_AUTH_TOKEN`, optional `NETLIFY_SITE_ID` | Netlify user settings, Applications, Personal access tokens; the site id is in Site configuration, or comes from `.netlify/state.json` after `netlify link` |
 | GitHub Actions and pull requests | `GITHUB_TOKEN` (or `GH_TOKEN`) | a fine-grained token with read access to the repo's Actions, pull requests and commit statuses (and write access to pull requests for `devpilot pr --post`), or `gh auth token` |
 | Sentry | `SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, optional `SENTRY_PROJECT`, `SENTRY_URL` for self-hosted | Sentry, Settings, Auth Tokens, with the `event:read`, `project:read` and `org:read` scopes |
@@ -135,11 +147,13 @@ All deploy tools are read-only. devpilot never redeploys, rolls back or changes 
 
 ## Safety
 
+- **Approval modes.** By default devpilot asks before each risky action. `--yes` approves routine ones, and in read-only modes every risky action is refused. When nobody is at the terminal (a script or CI), anything that needs a person is refused instead of waiting.
 - **Read-only modes.** `ask`, `explain`, `plan`, `review`, `pr`, `deploy` and `commit` get no edit or shell tools at all.
 - **Approval before anything changes.** `edit_file`, `write_file`, `run_tests` and `run_command` show a preview (a coloured diff for edits) and wait for `y`, `n` or `a` (always for this tool). If you say no, you can tell the agent what to do instead.
 - **`--yes` has limits.** It approves routine edits and commands, but destructive commands (`rm -rf`, `git push`, `git reset --hard`, `sudo`, `curl | sh`, deploys, `drop table` and similar) still ask a person, and are refused when nobody is at the terminal.
 - **Sandboxed paths.** Every path must stay inside the repository.
 - **Secrets stay out.** `.env*` files (except `.env.example`), keys and certificates are never read, searched or edited. API keys are removed from the environment of commands the agent runs, and secret-looking strings (tokens, JWTs, `password=` lines and your configured keys) are masked before tool output reaches the model.
+- **Posting to GitHub needs you.** `devpilot pr --post` shows the review and posts it only after you type `y`, even with `--yes`. The model has no tool that posts.
 - **Git is read-only** through the `git` tool. Anything else goes through `run_command` and its approval.
 
 ## Project notes
@@ -158,6 +172,7 @@ devpilot/
   prompts.py      system prompt and the prompt for each mode
   tools/repo.py   project_info, list_files, read_file, search_code, git, edit_file, write_file, run_tests, run_command
   tools/deploy.py Vercel, Netlify, Supabase, GitHub Actions and Sentry tools
+  watch.py        deploy --watch: polls deployments and explains each new failure
   http.py         small urllib wrapper that tests replace with a fake
 ```
 
@@ -170,7 +185,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The tests need no network access and no API keys. A scripted fake model drives the agent, a fake transport stands in for Vercel, Netlify, Supabase, GitHub and Sentry, and one end-to-end test runs the real CLI against a local fake OpenAI-compatible server on `127.0.0.1`.
+The tests need no network access and no API keys. A scripted fake model drives the agent, a fake transport stands in for Vercel, Netlify, Supabase, GitHub and Sentry, and one end-to-end test runs the real CLI against a local fake OpenAI-compatible server on `127.0.0.1`. Another test checks that every `devpilot` command in this README parses as written.
 
 ## Ideas for next steps
 

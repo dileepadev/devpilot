@@ -20,7 +20,7 @@ assignees: "dileepadev"
 - [ ] Agent loop / prompts
 - [ ] Repository tools
 - [ ] Safety (approval gate, sandbox, redaction)
-- [ ] Deploy doctor (Vercel, Supabase, GitHub Actions)
+- [ ] Deploy doctor (Vercel, Netlify, Supabase, GitHub Actions, Sentry)
 - [ ] CLI / terminal experience
 - [ ] Other
 

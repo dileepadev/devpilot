@@ -21,12 +21,12 @@ We will respond to your email as soon as possible and work with you to address a
 
 ## Scope
 
-devpilot is a command-line agent that reads a repository, can edit files and run commands after the user approves them, and reads Vercel, Supabase and GitHub Actions data with the user's own tokens.
+devpilot is a command-line agent that reads a repository, can edit files and run commands after the user approves them, reads Vercel, Netlify, Supabase, GitHub and Sentry data with the user's own tokens, and can post a pull request review after the user approves it.
 
 **In scope:**
 
 - Prompt injection, from repository files, commit messages, deployment logs, database logs or CI output, that leads to a file change or command running without the user's approval
-- Ways around the approval gate, including commands that the dangerous-command list should catch but doesn't, and risky tools reaching a read-only mode
+- Ways around the approval gate, including posting to GitHub without approval, commands that the dangerous-command list should catch but doesn't, and risky tools reaching a read-only mode
 - File tools reading or writing outside the repository root, or reading secret files such as `.env` or private keys
 - API keys or tokens leaking into the model's context, the terminal output, child processes or logs despite redaction
 - Exposed secrets, CI/CD or supply-chain weaknesses (dependencies, GitHub Actions)
