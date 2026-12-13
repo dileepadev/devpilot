@@ -3,7 +3,7 @@ name: codeql
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
   schedule:
     - cron: "17 4 * * 1" # weekly, to pick up new queries when the code hasn't changed
 

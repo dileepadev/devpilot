@@ -13,7 +13,14 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ## [Unreleased]
 
-Unreleased changes go here.
+### Fixed - Unreleased
+
+- The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
+
+### Changed - Unreleased
+
+- Tests and CodeQL run on pushes to `dev` as well as `main`, and Dependabot opens its updates against `dev` (refs #27)
+- CI runs markdownlint on every Markdown file with the repo config (refs #17)
 
 ## [v0.1.0] - Work in progress
 
