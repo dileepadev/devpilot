@@ -1,0 +1,396 @@
+"""Deploy doctor tools: Vercel deployments, Supabase logs and GitHub Actions.
+
+All of these are read-only. Tokens come from environment variables and are
+only sent to the service they belong to.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from devpilot.config import Integrations
+from devpilot.http import HttpClient, HttpError, iter_ndjson, raise_for_status
+from devpilot.tools import Registry, Tool, ToolError
+
+VERCEL_API = "https://api.vercel.com"
+SUPABASE_API = "https://api.supabase.com"
+GITHUB_API = "https://api.github.com"
+
+SUPABASE_SOURCES = [
+    "edge_logs", "postgres_logs", "postgrest_logs", "auth_logs", "auth_audit_logs", "storage_logs",
+    "realtime_logs", "function_edge_logs", "function_logs", "supavisor_logs", "pgbouncer_logs",
+]
+
+ERROR_WORDS = re.compile(r"\b(error|err!|failed|failure|fatal|panic|exception|traceback|cannot|unable|"
+                         r"not found|denied|timeout|timed out|exit code [1-9]|ELIFECYCLE)\b", re.IGNORECASE)
+
+
+def _ts(ms: int | float | None) -> str:
+    if not ms:
+        return ""
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _short(text: Any, n: int = 300) -> str:
+    s = str(text or "").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+# ---------------------------------------------------------------- Vercel
+class VercelTools:
+    def __init__(self, integrations: Integrations, http: HttpClient):
+        self.token = integrations.vercel_token
+        self.team_id = integrations.vercel_team_id
+        self.default_project = integrations.vercel_project
+        self.http = http
+
+    def _get(self, path: str, params: dict | None = None) -> Any:
+        params = dict(params or {})
+        if self.team_id:
+            params["teamId"] = self.team_id
+        try:
+            return self.http.get_json(f"{VERCEL_API}{path}", params=params,
+                                      headers={"Authorization": f"Bearer {self.token}"})
+        except HttpError as e:
+            hint = " Check that VERCEL_TOKEN is valid and VERCEL_TEAM_ID is set for team projects." \
+                if e.status in (401, 403) else ""
+            raise ToolError(f"Vercel API error {e.status}: {e}{hint}") from e
+
+    def list_projects(self, limit: int = 20) -> str:
+        data = self._get("/v9/projects", {"limit": min(int(limit), 100)})
+        rows = [f"- {p.get('name')} (id {p.get('id')}, framework {p.get('framework') or 'n/a'})"
+                for p in data.get("projects", [])]
+        return "\n".join(rows) or "No projects found."
+
+    def list_deployments(self, project: str | None = None, state: str | None = None, target: str | None = None,
+                         limit: int = 10) -> str:
+        project = project or self.default_project
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 50))}
+        if project:
+            params["projectId"] = project
+        if state:
+            params["state"] = state.upper()
+        if target:
+            params["target"] = target
+        data = self._get("/v6/deployments", params)
+        rows = []
+        for d in data.get("deployments", []):
+            meta = d.get("meta") or {}
+            commit = meta.get("githubCommitMessage") or meta.get("gitlabCommitMessage") or ""
+            sha = (meta.get("githubCommitSha") or "")[:7]
+            rows.append(
+                f"- {d.get('uid')} | {d.get('state') or d.get('readyState')} | {d.get('target') or 'preview'} | "
+                f"{_ts(d.get('created') or d.get('createdAt'))} | {d.get('name')} | https://{d.get('url')}"
+                + (f" | commit {sha} \"{_short(commit, 80)}\"" if commit or sha else "")
+                + (f" | branch {meta.get('githubCommitRef')}" if meta.get("githubCommitRef") else "")
+            )
+        return "\n".join(rows) or "No deployments found for that filter."
+
+    def get_deployment(self, id_or_url: str) -> str:
+        d = self._get(f"/v13/deployments/{id_or_url.replace('https://', '').strip('/')}")
+        meta = d.get("meta") or {}
+        fields = {
+            "id": d.get("id"), "name": d.get("name"), "url": d.get("url"), "state": d.get("readyState"),
+            "target": d.get("target"), "created": _ts(d.get("createdAt")), "ready": _ts(d.get("ready")),
+            "errorCode": d.get("errorCode"), "errorMessage": d.get("errorMessage"),
+            "errorStep": d.get("errorStep"), "framework": (d.get("projectSettings") or {}).get("framework"),
+            "commit": meta.get("githubCommitSha"), "commitMessage": meta.get("githubCommitMessage"),
+            "branch": meta.get("githubCommitRef"), "regions": d.get("regions"),
+        }
+        return "\n".join(f"{k}: {v}" for k, v in fields.items() if v not in (None, "", []))
+
+    def build_logs(self, id_or_url: str, limit: int = 200, errors_only: bool = False) -> str:
+        ident = id_or_url.replace("https://", "").strip("/")
+        events = self._get(f"/v3/deployments/{ident}/events",
+                           {"builds": 1, "direction": "backward", "limit": max(1, min(int(limit), 2000)),
+                            "follow": 0})
+        if isinstance(events, dict):
+            events = events.get("events", [])
+        lines = []
+        for ev in reversed(events or []):
+            payload = ev.get("payload") or {}
+            text = payload.get("text") or ev.get("text") or ""
+            kind = ev.get("type", "")
+            if not text and kind not in ("exit", "deployment-state"):
+                continue
+            if errors_only and kind != "stderr" and not ERROR_WORDS.search(text):
+                continue
+            lines.append(f"[{kind}] {text}".rstrip())
+        if not lines:
+            return "No build log lines found" + (" that look like errors." if errors_only else ".")
+        return "\n".join(lines[-int(limit):])
+
+    def runtime_logs(self, deployment_id: str, project: str | None = None, limit: int = 100,
+                     errors_only: bool = True) -> str:
+        project = project or self.default_project
+        if not project:
+            raise ToolError("runtime_logs needs the project id or name (or set VERCEL_PROJECT).")
+        params = {"teamId": self.team_id} if self.team_id else None
+        try:
+            lines = self.http.stream_lines(
+                f"{VERCEL_API}/v1/projects/{project}/deployments/{deployment_id}/runtime-logs",
+                params=params, headers={"Authorization": f"Bearer {self.token}"},
+                max_lines=max(1, min(int(limit), 500)) * (4 if errors_only else 1), timeout=12,
+            )
+        except HttpError as e:
+            raise ToolError(f"Vercel API error {e.status}: {e}") from e
+        out = []
+        for entry in iter_ndjson("\n".join(lines)):
+            level = entry.get("level") or entry.get("type") or ""
+            msg = entry.get("message") or entry.get("text") or ""
+            status = entry.get("responseStatusCode") or entry.get("statusCode") or ""
+            is_err = level in ("error", "fatal") or (str(status).isdigit() and int(status) >= 500) \
+                or ERROR_WORDS.search(msg)
+            if errors_only and not is_err:
+                continue
+            when = _ts(entry.get("timestampInMs") or entry.get("timestamp"))
+            path = entry.get("requestPath") or entry.get("path") or ""
+            out.append(f"{when} {level} {status} {path} {_short(msg, 500)}".strip())
+        if not out:
+            return "No runtime log lines found in the recent stream" + (" that look like errors." if errors_only else ".")
+        return "\n".join(out[: int(limit)])
+
+    def register(self, registry: Registry) -> None:
+        S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
+
+        def obj(props, req=None):
+            return {"type": "object", "properties": props, "required": req or []}
+
+        registry.add(Tool("vercel_list_projects", "List Vercel projects for the token's account or team.",
+                          obj({"limit": I}), self.list_projects, group="deploy"))
+        registry.add(Tool("vercel_list_deployments",
+                          "List recent Vercel deployments, newest first. Filter by project, state (ERROR, READY, BUILDING, CANCELED) or target (production, preview).",
+                          obj({"project": S, "state": S, "target": S, "limit": I}), self.list_deployments,
+                          group="deploy"))
+        registry.add(Tool("vercel_get_deployment", "Get one deployment's status, error code, error message and commit.",
+                          obj({"id_or_url": S}, ["id_or_url"]), self.get_deployment, group="deploy"))
+        registry.add(Tool("vercel_build_logs", "Read a deployment's build log. Set errors_only to see only failing lines.",
+                          obj({"id_or_url": S, "limit": I, "errors_only": B}, ["id_or_url"]), self.build_logs,
+                          group="deploy"))
+        registry.add(Tool("vercel_runtime_logs", "Read recent runtime (function) logs for a deployment. Defaults to errors only.",
+                          obj({"deployment_id": S, "project": S, "limit": I, "errors_only": B}, ["deployment_id"]),
+                          self.runtime_logs, group="deploy"))
+
+
+# -------------------------------------------------------------- Supabase
+class SupabaseTools:
+    def __init__(self, integrations: Integrations, http: HttpClient, now=None):
+        self.token = integrations.supabase_token
+        self.ref = integrations.supabase_project_ref
+        self.http = http
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def _get(self, path: str, params: Any = None) -> Any:
+        try:
+            return self.http.get_json(f"{SUPABASE_API}{path}", params=params,
+                                      headers={"Authorization": f"Bearer {self.token}"})
+        except HttpError as e:
+            hint = " Check SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF." if e.status in (401, 403, 404) else ""
+            raise ToolError(f"Supabase API error {e.status}: {e}{hint}") from e
+
+    def health(self) -> str:
+        services = ["auth", "db", "pooler", "realtime", "rest", "storage"]
+        data = self._get(f"/v1/projects/{self.ref}/health", [("services", s) for s in services])
+        rows = []
+        for svc in data or []:
+            info = svc.get("info") or {}
+            extra = f" ({_short(svc.get('error'), 200)})" if svc.get("error") else ""
+            rows.append(f"- {svc.get('name')}: {svc.get('status')}{' healthy' if svc.get('healthy') else ''}"
+                        f"{' ' + str(info.get('version')) if info.get('version') else ''}{extra}")
+        project = self._get(f"/v1/projects/{self.ref}")
+        head = f"Project {project.get('name')} ({self.ref}) status: {project.get('status')}, region {project.get('region')}"
+        return head + "\n" + ("\n".join(rows) or "No service health returned.")
+
+    def _query(self, sql: str, minutes: int) -> list[dict]:
+        end = self._now()
+        start = end - timedelta(minutes=max(1, min(int(minutes), 1440)))
+        data = self._get(f"/v1/projects/{self.ref}/analytics/endpoints/logs.all", {
+            "sql": sql, "iso_timestamp_start": start.isoformat().replace("+00:00", "Z"),
+            "iso_timestamp_end": end.isoformat().replace("+00:00", "Z"),
+        })
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"]
+            raise ToolError(f"log query failed: {err.get('message') if isinstance(err, dict) else err}")
+        return (data or {}).get("result") or []
+
+    @staticmethod
+    def build_sql(source: str, errors_only: bool, search: str | None, limit: int, legacy: bool = False) -> str:
+        if source not in SUPABASE_SOURCES:
+            raise ToolError(f"unknown source '{source}'. Use one of: {', '.join(SUPABASE_SOURCES)}")
+        limit = max(1, min(int(limit), 200))
+        conds: list[str] = []
+        esc = (search or "").replace("\\", "\\\\").replace("'", "\\'")
+        if legacy:  # older projects (BigQuery engine): one table per source
+            if errors_only:
+                conds.append("regexp_contains(event_message, '(?i)error|fatal|panic|exception|failed|denied')")
+            if esc:
+                pat = re.escape(search or "").replace("\\", "\\\\").replace("'", "\\'")
+                conds.append(f"regexp_contains(event_message, '(?i){pat}')")
+            where = f" where {' and '.join(conds)}" if conds else ""
+            return f"select id, timestamp, event_message from {source}{where} order by timestamp desc limit {limit}"
+        conds.append(f"source = '{source}'")
+        if errors_only:
+            if source in ("edge_logs", "function_edge_logs"):
+                conds.append("toInt32OrZero(log_attributes['response.status_code']) >= 400")
+            else:
+                conds.append("match(event_message, '(?i)error|fatal|panic|exception|failed|denied')")
+        if esc:
+            conds.append(f"positionCaseInsensitive(event_message, '{esc}') > 0")
+        extra = ", log_attributes['response.status_code'] as status, log_attributes['request.path'] as path" \
+            if source in ("edge_logs", "function_edge_logs") else ""
+        return (f"select timestamp, event_message{extra} from logs where {' and '.join(conds)} "
+                f"order by timestamp desc limit {limit}")
+
+    def logs(self, source: str = "postgres_logs", errors_only: bool = True, minutes: int = 60,
+             search: str | None = None, limit: int = 50) -> str:
+        try:
+            rows = self._query(self.build_sql(source, errors_only, search, limit), minutes)
+        except ToolError as first:
+            try:  # projects still on the legacy log engine
+                rows = self._query(self.build_sql(source, errors_only, search, limit, legacy=True), minutes)
+            except ToolError:
+                raise first
+        if not rows:
+            return f"No {'error ' if errors_only else ''}lines in {source} in the last {minutes} minutes."
+        out = []
+        for r in rows:
+            ts = r.get("timestamp")
+            if isinstance(ts, (int, float)) and ts > 1e14:  # microseconds
+                ts = datetime.fromtimestamp(ts / 1e6, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            extra = " ".join(f"{k}={r[k]}" for k in ("status", "path") if r.get(k))
+            out.append(f"{ts} {extra} {_short(r.get('event_message'), 600)}".replace("  ", " ").strip())
+        return "\n".join(out)
+
+    def logs_sql(self, sql: str, minutes: int = 60) -> str:
+        if not re.match(r"^\s*(select|with)\b", sql, re.IGNORECASE):
+            raise ToolError("only SELECT queries are allowed")
+        rows = self._query(sql, minutes)
+        return "\n".join(str(r) for r in rows[:200]) or "No rows."
+
+    def register(self, registry: Registry) -> None:
+        S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
+
+        def obj(props, req=None):
+            return {"type": "object", "properties": props, "required": req or []}
+
+        registry.add(Tool("supabase_health", "Check the Supabase project's status and the health of auth, db, pooler, realtime, rest and storage.",
+                          obj({}), self.health, group="deploy"))
+        registry.add(Tool("supabase_logs",
+                          "Read recent Supabase logs for one source. Sources: " + ", ".join(SUPABASE_SOURCES)
+                          + ". edge_logs = API gateway requests, postgres_logs = database errors and RLS, auth_logs = sign-in, function_logs = Edge Function console output.",
+                          obj({"source": {**S, "enum": SUPABASE_SOURCES}, "errors_only": B,
+                               "minutes": {**I, "description": "Look-back window, max 1440"},
+                               "search": {**S, "description": "Optional text to look for"}, "limit": I}),
+                          self.logs, group="deploy"))
+        registry.add(Tool("supabase_logs_sql", "Run a custom read-only SQL query against Supabase logs (ClickHouse: table 'logs' with columns timestamp, source, event_message, log_attributes).",
+                          obj({"sql": S, "minutes": I}, ["sql"]), self.logs_sql, group="deploy"))
+
+
+# ------------------------------------------------------- GitHub Actions
+def detect_github_repo(root: Path) -> str | None:
+    try:
+        url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=root, capture_output=True, text=True,
+                             timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"github\.com[:/]([^/]+)/([^/.]+?)(?:\.git)?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+class GitHubCITools:
+    def __init__(self, integrations: Integrations, http: HttpClient, root: Path):
+        self.token = integrations.github_token
+        self.http = http
+        self.root = root
+
+    def _repo(self, repo: str | None) -> str:
+        repo = repo or detect_github_repo(self.root)
+        if not repo or "/" not in repo:
+            raise ToolError("Could not find the GitHub repo from 'git remote'. Pass repo as owner/name.")
+        return repo
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28"}
+
+    def _get(self, path: str, params: dict | None = None) -> Any:
+        try:
+            return self.http.get_json(f"{GITHUB_API}{path}", params=params, headers=self._headers())
+        except HttpError as e:
+            raise ToolError(f"GitHub API error {e.status}: {e}") from e
+
+    def recent_runs(self, repo: str | None = None, branch: str | None = None, status: str | None = None,
+                    limit: int = 10) -> str:
+        r = self._repo(repo)
+        data = self._get(f"/repos/{r}/actions/runs",
+                         {"per_page": max(1, min(int(limit), 50)), "branch": branch, "status": status})
+        rows = [
+            f"- run {x.get('id')} | {x.get('name')} | {x.get('status')}/{x.get('conclusion')} | "
+            f"{x.get('head_branch')} @ {(x.get('head_sha') or '')[:7]} | {x.get('created_at')} | "
+            f"{_short((x.get('head_commit') or {}).get('message', ''), 80)}"
+            for x in data.get("workflow_runs", [])
+        ]
+        return "\n".join(rows) or "No workflow runs found."
+
+    def failed_jobs(self, run_id: int, repo: str | None = None, log_lines: int = 80) -> str:
+        r = self._repo(repo)
+        jobs = self._get(f"/repos/{r}/actions/runs/{int(run_id)}/jobs", {"per_page": 100}).get("jobs", [])
+        failed = [j for j in jobs if j.get("conclusion") in ("failure", "timed_out", "cancelled")]
+        if not failed:
+            return f"No failed jobs in run {run_id}. Jobs: " + ", ".join(
+                f"{j.get('name')}={j.get('conclusion')}" for j in jobs)
+        parts = []
+        for job in failed[:3]:
+            steps = [s.get("name") for s in job.get("steps", []) if s.get("conclusion") == "failure"]
+            parts.append(f"## Job '{job.get('name')}' {job.get('conclusion')} (failed steps: {', '.join(steps) or 'n/a'})")
+            parts.append(self._job_log_tail(r, job.get("id"), log_lines))
+        return "\n".join(parts)
+
+    def _job_log_tail(self, repo: str, job_id: Any, n: int) -> str:
+        # The logs endpoint redirects to signed storage; don't send our token there.
+        resp = self.http.request("GET", f"{GITHUB_API}/repos/{repo}/actions/jobs/{job_id}/logs",
+                                 headers=self._headers(), follow_redirects=False)
+        if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+            resp = self.http.request("GET", resp.headers["location"], headers={"Accept": "text/plain"})
+        try:
+            raise_for_status(resp)
+        except HttpError as e:
+            return f"(could not read the job log: {e})"
+        lines = [re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s", "", ln) for ln in resp.text.splitlines()]
+        err_idx = [i for i, ln in enumerate(lines) if "##[error]" in ln or ERROR_WORDS.search(ln)]
+        if err_idx:
+            start = max(0, err_idx[0] - 20)
+            window = lines[start:start + int(n)]
+        else:
+            window = lines[-int(n):]
+        return "\n".join(window)
+
+    def register(self, registry: Registry) -> None:
+        S, I = {"type": "string"}, {"type": "integer"}
+
+        def obj(props, req=None):
+            return {"type": "object", "properties": props, "required": req or []}
+
+        registry.add(Tool("ci_recent_runs", "List recent GitHub Actions runs for this repo (or owner/name). Filter by branch or status (e.g. failure).",
+                          obj({"repo": S, "branch": S, "status": S, "limit": I}), self.recent_runs, group="deploy"))
+        registry.add(Tool("ci_failed_jobs", "Show the failed jobs and failing steps of a GitHub Actions run, with the relevant part of each job's log.",
+                          obj({"run_id": I, "repo": S, "log_lines": I}, ["run_id"]), self.failed_jobs, group="deploy"))
+
+
+def register_deploy_tools(registry: Registry, integrations: Integrations, http: HttpClient, root: Path) -> list[str]:
+    """Register whichever integrations have credentials. Returns their names."""
+    enabled = []
+    if integrations.vercel:
+        VercelTools(integrations, http).register(registry)
+        enabled.append("Vercel")
+    if integrations.supabase:
+        SupabaseTools(integrations, http).register(registry)
+        enabled.append("Supabase")
+    if integrations.github:
+        GitHubCITools(integrations, http, root).register(registry)
+        enabled.append("GitHub Actions")
+    return enabled
