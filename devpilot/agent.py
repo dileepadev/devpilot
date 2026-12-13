@@ -1,0 +1,84 @@
+"""The agent loop: ask the model, run the tools it calls, repeat."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from devpilot.llm import ChatModel, ToolCall
+from devpilot.tools import Registry, redact
+from devpilot.ui import UI
+
+
+@dataclass
+class RunResult:
+    answer: str
+    steps: int
+    tool_calls: list[str] = field(default_factory=list)
+    hit_step_limit: bool = False
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+def _summarize_args(args: dict[str, Any]) -> str:
+    parts = []
+    for k, v in args.items():
+        s = str(v).replace("\n", "⏎")
+        parts.append(f"{k}={s[:60] + '…' if len(s) > 60 else s}")
+    return ", ".join(parts)
+
+
+class Agent:
+    def __init__(self, model: ChatModel, registry: Registry, system_prompt: str, *, ui: UI | None = None,
+                 max_steps: int = 25, secrets: list[str] | None = None):
+        self.model = model
+        self.registry = registry
+        self.ui = ui or UI()
+        self.max_steps = max_steps
+        self.secrets = secrets or []
+        self.messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+
+    def reset(self) -> None:
+        self.messages = self.messages[:1]
+
+    def run(self, user_input: str) -> RunResult:
+        self.messages.append({"role": "user", "content": user_input})
+        calls_made: list[str] = []
+        usage: dict[str, int] = {}
+        schemas = self.registry.schemas() or None
+
+        for step in range(1, self.max_steps + 1):
+            reply = self.model.chat(self.messages, schemas)
+            for k, v in reply.usage.items():
+                usage[k] = usage.get(k, 0) + v
+            self.messages.append(reply.to_dict())
+            if not reply.tool_calls:
+                return RunResult((reply.content or "").strip(), step, calls_made, usage=usage)
+            if reply.content and reply.content.strip():
+                self.ui.info(reply.content.strip())
+            for call in reply.tool_calls:
+                calls_made.append(call.name)
+                result = self._execute(call)
+                self.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name,
+                                      "content": result})
+
+        # Out of steps: ask for a final answer with no more tool use.
+        self.messages.append({"role": "user", "content": (
+            "You have reached the step limit. Stop calling tools and give your best final answer now, "
+            "including what you could not finish.")})
+        reply = self.model.chat(self.messages, None)
+        self.messages.append(reply.to_dict())
+        return RunResult((reply.content or "").strip(), self.max_steps, calls_made, hit_step_limit=True,
+                         usage=usage)
+
+    def _execute(self, call: ToolCall) -> str:
+        try:
+            args = call.parsed_arguments()
+        except (ValueError, json.JSONDecodeError) as e:
+            self.ui.tool_call(call.name, "(bad arguments)")
+            return f"Error: the arguments were not valid JSON ({e}). Send a JSON object."
+        self.ui.tool_call(call.name, _summarize_args(args))
+        result = self.registry.run(call.name, args)
+        result = redact(result, self.secrets)
+        self.ui.tool_result(result)
+        return result
