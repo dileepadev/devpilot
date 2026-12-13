@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+Changes are organized into the following categories:
+
+- **Added:** New features or functionality introduced to the project.
+- **Changed:** Modifications to existing functionality that do not add new features.
+- **Fixed:** Bug fixes that resolve issues or correct unintended behavior.
+- **Removed:** Features or components that have been removed from the project.
+
+See [VERSIONING.md](VERSIONING.md) for the release process.
+
+## [Unreleased]
+
+Unreleased changes go here.
+
+## [v0.1.0] - Work in progress
+
+### Added - v0.1.0
+
+- Community standards (refs #3):
+  - [.github/ISSUE_TEMPLATE/](./.github/ISSUE_TEMPLATE) - Issue templates, including agent behavior reports, tasks and plans; blank issues are turned off
+  - [.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md) - Pull request template with a **Safety impact** section
+  - [BRANCH_NAMING_GUIDELINES.md](./BRANCH_NAMING_GUIDELINES.md), [COMMIT_MESSAGE_GUIDELINES.md](./COMMIT_MESSAGE_GUIDELINES.md), [PULL_REQUEST_GUIDELINES.md](./PULL_REQUEST_GUIDELINES.md)
+  - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CONTRIBUTING.md](./CONTRIBUTING.md), [SECURITY.md](./SECURITY.md)
+  - [CHANGELOG.md](./CHANGELOG.md), [VERSIONING.md](./VERSIONING.md), [TODO.md](./TODO.md), [LICENSE](./LICENSE)
+  - Agent instructions: [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md)
+  - Markdown lint configuration: [.markdownlint.jsonc](./.markdownlint.jsonc)
+  - CodeQL code scanning for Python and GitHub Actions, and Dependabot for pip and GitHub Actions
+
+<!-- Release entry template:
+
+## [v0.1.0] - YYYY-MM-DD
+
+### Added - v0.1.0
+
+- ...
+
+### Changed - v0.1.0
+
+- ...
+
+### Fixed - v0.1.0
+
+- ...
+-->
+
+[Unreleased]: https://github.com/dileepadev/devpilot/commits/main
+[v0.1.0]: https://github.com/dileepadev/devpilot/commits/v0.1.0
