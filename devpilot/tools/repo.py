@@ -1,0 +1,351 @@
+"""Repository tools: browse, search, read, edit, and run commands and tests.
+
+Every path is resolved inside the repository root, secret files are never
+read, and anything that changes the disk or runs code goes through the
+Approver with a preview first.
+"""
+
+from __future__ import annotations
+
+import difflib
+import fnmatch
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+from devpilot.approval import Approver, is_dangerous
+from devpilot.config import SECRET_ENV_VARS
+from devpilot.tools import Registry, Tool, ToolError
+
+IGNORED_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", "dist", "build", ".next", ".nuxt", ".svelte-kit", ".vercel", ".turbo", "target",
+    "coverage", ".idea", ".vscode", ".gradle", ".dart_tool", "Pods", ".tox",
+}
+
+SECRET_FILE_PATTERNS = [
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore",
+    "credentials.json", "service-account*.json", ".npmrc", ".pypirc", ".netrc",
+]
+SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template"}
+
+GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "branch", "ls-files", "rev-parse", "shortlog",
+                 "describe", "remote", "tag", "grep"}
+
+MAX_READ_LINES = 400
+MAX_FILE_BYTES = 2_000_000
+
+
+def is_secret_file(path: Path) -> bool:
+    name = path.name
+    if name in SECRET_FILE_ALLOW:
+        return False
+    return any(fnmatch.fnmatch(name, pat) for pat in SECRET_FILE_PATTERNS)
+
+
+class RepoTools:
+    def __init__(self, root: Path, approver: Approver, test_command: str | None = None,
+                 command_timeout: int = 180):
+        self.root = Path(root).resolve()
+        self.approver = approver
+        self.test_command = test_command
+        self.command_timeout = command_timeout
+
+    # ---- helpers -------------------------------------------------------
+    def resolve(self, path: str) -> Path:
+        p = (self.root / (path or ".")).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise ToolError(f"'{path}' is outside the repository; only files under {self.root} are allowed.")
+        return p
+
+    def rel(self, p: Path) -> str:
+        return str(p.relative_to(self.root)) if p != self.root else "."
+
+    def _safe_env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV_VARS}
+        env.setdefault("CI", "1")  # keeps test runners and package managers non-interactive
+        return env
+
+    def _run(self, args: list[str] | str, shell: bool = False, timeout: int | None = None) -> str:
+        try:
+            proc = subprocess.run(
+                args, cwd=self.root, shell=shell, capture_output=True, text=True,
+                timeout=timeout or self.command_timeout, env=self._safe_env(), stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+            return f"Timed out after {timeout or self.command_timeout}s.\n{out}"
+        except FileNotFoundError as e:
+            raise ToolError(f"command not found: {e.filename}") from e
+        output = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr.strip() else "")
+        return f"exit code {proc.returncode}\n{output.strip()}"
+
+    def _is_git_repo(self) -> bool:
+        return (self.root / ".git").exists()
+
+    # ---- read-only tools -----------------------------------------------
+    def list_files(self, path: str = ".", max_depth: int = 4, pattern: str | None = None) -> str:
+        base = self.resolve(path)
+        if not base.exists():
+            raise ToolError(f"{path} does not exist")
+        files: list[str] = []
+        if self._is_git_repo() and shutil.which("git"):
+            proc = subprocess.run(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", self.rel(base)],
+                cwd=self.root, capture_output=True, text=True,
+            )
+            if proc.returncode == 0:
+                files = [f for f in proc.stdout.splitlines() if f]
+        if not files:
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+                depth = len(Path(dirpath).relative_to(base).parts)
+                if depth >= max_depth:
+                    dirnames[:] = []
+                for f in sorted(filenames):
+                    files.append(self.rel(Path(dirpath) / f))
+        if pattern:
+            files = [f for f in files if fnmatch.fnmatch(f, pattern) or fnmatch.fnmatch(Path(f).name, pattern)]
+        files = [f for f in files if len(Path(f).parts) <= max_depth + len(Path(self.rel(base)).parts)]
+        total = len(files)
+        shown = files[:400]
+        suffix = f"\n… and {total - 400} more" if total > 400 else ""
+        return f"{total} files\n" + "\n".join(shown) + suffix if shown else "No files found."
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
+        p = self.resolve(path)
+        if is_secret_file(p):
+            raise ToolError(f"{path} looks like a secrets file, so devpilot does not read it.")
+        if not p.is_file():
+            raise ToolError(f"{path} is not a file")
+        if p.stat().st_size > MAX_FILE_BYTES:
+            raise ToolError(f"{path} is too large to read ({p.stat().st_size} bytes)")
+        raw = p.read_bytes()
+        if b"\0" in raw[:4096]:
+            return f"{path} is a binary file ({len(raw)} bytes)."
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        start = max(1, int(start_line))
+        end = min(len(lines), int(end_line) if end_line else start + MAX_READ_LINES - 1)
+        end = min(end, start + MAX_READ_LINES - 1)
+        body = "\n".join(f"{i:>5}  {lines[i - 1]}" for i in range(start, end + 1))
+        more = f"\n… file has {len(lines)} lines; read more with start_line={end + 1}" if end < len(lines) else ""
+        return f"{self.rel(p)} (lines {start}-{end} of {len(lines)})\n{body}{more}"
+
+    def search_code(self, pattern: str, path: str = ".", glob: str | None = None, max_results: int = 60,
+                    ignore_case: bool = False) -> str:
+        base = self.resolve(path)
+        max_results = max(1, min(int(max_results), 300))
+        if shutil.which("rg"):
+            args = ["rg", "--line-number", "--no-heading", "--color=never", "--max-columns=300",
+                    "--max-count=20"]
+            if ignore_case:
+                args.append("-i")
+            for pat in SECRET_FILE_PATTERNS:
+                args += ["--glob", f"!{pat}"]
+            if glob:
+                args += ["--glob", glob]
+            args += ["-e", pattern, "--", self.rel(base)]
+            proc = subprocess.run(args, cwd=self.root, capture_output=True, text=True)
+            if proc.returncode == 2:
+                raise ToolError(proc.stderr.strip() or "search failed")
+            hits = proc.stdout.splitlines()
+        else:
+            try:
+                rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+            except re.error as e:
+                raise ToolError(f"invalid regex: {e}") from e
+            hits = []
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+                for f in sorted(filenames):
+                    fp = Path(dirpath) / f
+                    if is_secret_file(fp) or (glob and not fnmatch.fnmatch(f, glob)):
+                        continue
+                    try:
+                        text = fp.read_text(encoding="utf-8")
+                    except (UnicodeDecodeError, OSError):
+                        continue
+                    for n, line in enumerate(text.splitlines(), 1):
+                        if rx.search(line):
+                            hits.append(f"{self.rel(fp)}:{n}:{line[:300]}")
+                if len(hits) > max_results * 3:
+                    break
+        if not hits:
+            return f"No matches for {pattern!r}."
+        extra = f"\n… {len(hits) - max_results} more matches; narrow the search" if len(hits) > max_results else ""
+        return "\n".join(hits[:max_results]) + extra
+
+    def git(self, args: str) -> str:
+        parts = shlex.split(args)
+        if not parts:
+            raise ToolError("give git arguments, for example 'status' or 'log -n 5 --oneline'")
+        if parts[0] not in GIT_READ_ONLY:
+            raise ToolError(f"git {parts[0]} is not allowed here. Read-only subcommands: {', '.join(sorted(GIT_READ_ONLY))}. "
+                            "Use run_command for anything else (it asks the user first).")
+        if parts[0] == "remote" and len(parts) > 1 and parts[1] not in {"-v", "show", "get-url"}:
+            raise ToolError("only 'git remote -v', 'show' and 'get-url' are allowed")
+        if parts[0] in {"branch", "tag"} and any(a.startswith("-d") or a.startswith("-D") or a in {"-m", "-M", "--delete"} for a in parts[1:]):
+            raise ToolError(f"changing {parts[0]}es is not allowed here")
+        return self._run(["git", "--no-pager", *parts], timeout=60)
+
+    def project_info(self) -> str:
+        """Detect languages, package managers, scripts and test commands."""
+        info: dict[str, object] = {"root": str(self.root)}
+        markers = {
+            "package.json": "node", "pyproject.toml": "python", "requirements.txt": "python",
+            "go.mod": "go", "Cargo.toml": "rust", "pom.xml": "java (maven)", "build.gradle": "java (gradle)",
+            "pubspec.yaml": "dart/flutter", "Gemfile": "ruby", "composer.json": "php", "*.csproj": "dotnet",
+            "vercel.json": "vercel", "supabase/config.toml": "supabase", "Dockerfile": "docker",
+            ".github/workflows": "github actions",
+        }
+        found = []
+        for marker, kind in markers.items():
+            if "*" in marker:
+                if list(self.root.glob(marker)):
+                    found.append(kind)
+            elif (self.root / marker).exists():
+                found.append(kind)
+        info["detected"] = sorted(set(found))
+        pkg = self.root / "package.json"
+        if pkg.is_file():
+            try:
+                data = json.loads(pkg.read_text(encoding="utf-8"))
+                info["npm_scripts"] = data.get("scripts", {})
+                deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
+                info["key_dependencies"] = sorted(deps)[:40]
+            except ValueError:
+                pass
+        info["test_command"] = self.detect_test_command() or "not detected"
+        for notes in (".devpilot.md", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md"):
+            if (self.root / notes).is_file():
+                info.setdefault("notes_files", []).append(notes)  # type: ignore[union-attr]
+        return json.dumps(info, indent=2)
+
+    def detect_test_command(self) -> str | None:
+        if self.test_command:
+            return self.test_command
+        r = self.root
+        pkg = r / "package.json"
+        if pkg.is_file():
+            try:
+                scripts = json.loads(pkg.read_text(encoding="utf-8")).get("scripts", {})
+            except ValueError:
+                scripts = {}
+            test = scripts.get("test", "")
+            if test and "no test specified" not in test:
+                runner = "pnpm" if (r / "pnpm-lock.yaml").exists() else "yarn" if (r / "yarn.lock").exists() else "npm"
+                return f"{runner} test" if runner != "npm" else "npm test --silent"
+        if (r / "pyproject.toml").exists() or (r / "pytest.ini").exists() or (r / "tests").is_dir() \
+                or (r / "setup.cfg").exists():
+            return "python -m pytest -q"
+        if (r / "go.mod").exists():
+            return "go test ./..."
+        if (r / "Cargo.toml").exists():
+            return "cargo test"
+        if (r / "pubspec.yaml").exists():
+            return "flutter test"
+        if (r / "pom.xml").exists():
+            return "mvn -q test"
+        if (r / "build.gradle").exists() or (r / "build.gradle.kts").exists():
+            return "./gradlew test"
+        makefile = r / "Makefile"
+        if makefile.is_file() and re.search(r"^test:", makefile.read_text(errors="ignore"), re.M):
+            return "make test"
+        return None
+
+    # ---- tools that change things (always confirmed) ---------------------
+    def _preview_diff(self, rel: str, before: str, after: str) -> str:
+        diff = difflib.unified_diff(before.splitlines(), after.splitlines(), f"a/{rel}", f"b/{rel}", lineterm="")
+        text = "\n".join(diff)
+        return text if len(text) < 8000 else text[:8000] + "\n… (diff cut for display)"
+
+    def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
+        p = self.resolve(path)
+        if is_secret_file(p):
+            raise ToolError(f"{path} looks like a secrets file, so devpilot does not edit it.")
+        if not p.is_file():
+            raise ToolError(f"{path} does not exist. Use write_file to create a new file.")
+        before = p.read_text(encoding="utf-8")
+        count = before.count(old_text)
+        if not old_text or count == 0:
+            raise ToolError("old_text was not found. Read the file again and copy the exact text, including spaces.")
+        if count > 1 and not replace_all:
+            raise ToolError(f"old_text appears {count} times. Add surrounding lines so it is unique, or set replace_all.")
+        after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
+        rel = self.rel(p)
+        ok, reason = self.approver.confirm("edit_file", f"edit {rel}", self._preview_diff(rel, before, after))
+        if not ok:
+            return reason
+        p.write_text(after, encoding="utf-8")
+        return f"Edited {rel} ({count if replace_all else 1} replacement)."
+
+    def write_file(self, path: str, content: str) -> str:
+        p = self.resolve(path)
+        if is_secret_file(p):
+            raise ToolError(f"{path} looks like a secrets file, so devpilot does not write it.")
+        before = p.read_text(encoding="utf-8") if p.is_file() else ""
+        rel = self.rel(p)
+        verb = "overwrite" if p.exists() else "create"
+        ok, reason = self.approver.confirm("write_file", f"{verb} {rel}", self._preview_diff(rel, before, content))
+        if not ok:
+            return reason
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"Wrote {rel} ({len(content.splitlines())} lines)."
+
+    def run_command(self, command: str, timeout: int | None = None) -> str:
+        dangerous = is_dangerous(command)
+        ok, reason = self.approver.confirm("run_command", f"run: {command}", dangerous=dangerous)
+        if not ok:
+            return reason
+        return self._run(command, shell=True, timeout=min(int(timeout or self.command_timeout), 900))
+
+    def run_tests(self, target: str | None = None) -> str:
+        cmd = self.detect_test_command()
+        if not cmd:
+            raise ToolError("No test command found. Set DEVPILOT_TEST_CMD, or use run_command.")
+        if target:
+            cmd = f"{cmd} {shlex.quote(target)}"
+        ok, reason = self.approver.confirm("run_tests", f"run the tests: {cmd}")
+        if not ok:
+            return reason
+        return self._run(cmd, shell=True, timeout=max(self.command_timeout, 600))
+
+    # ---- registration --------------------------------------------------
+    def register(self, registry: Registry) -> None:
+        S = {"type": "string"}
+        I = {"type": "integer"}
+        B = {"type": "boolean"}
+
+        def obj(props: dict, required: list[str] | None = None) -> dict:
+            return {"type": "object", "properties": props, "required": required or []}
+
+        registry.add(Tool("project_info", "Detect the project's languages, frameworks, npm scripts, test command and notes files. Call this first in an unfamiliar repo.",
+                          obj({}), self.project_info))
+        registry.add(Tool("list_files", "List files in the repository (respects .gitignore).",
+                          obj({"path": {**S, "description": "Directory relative to the repo root. Default '.'"},
+                               "max_depth": {**I, "description": "How deep to go. Default 4."},
+                               "pattern": {**S, "description": "Optional glob such as '*.ts' or 'src/**/*.py'."}}),
+                          self.list_files))
+        registry.add(Tool("read_file", f"Read a text file with line numbers, up to {MAX_READ_LINES} lines per call.",
+                          obj({"path": S, "start_line": I, "end_line": I}, ["path"]), self.read_file))
+        registry.add(Tool("search_code", "Search file contents with a regular expression (ripgrep). Returns path:line:text.",
+                          obj({"pattern": S, "path": S, "glob": {**S, "description": "Limit to files like '*.py'"},
+                               "max_results": I, "ignore_case": B}, ["pattern"]), self.search_code))
+        registry.add(Tool("git", "Run a read-only git command, e.g. 'status', 'diff HEAD~1', 'log -n 10 --oneline', 'blame -L 10,40 src/app.ts'.",
+                          obj({"args": S}, ["args"]), self.git))
+        registry.add(Tool("edit_file", "Replace exact text in an existing file. The user sees the diff and must approve it.",
+                          obj({"path": S, "old_text": {**S, "description": "Exact text to replace, unique in the file"},
+                               "new_text": S, "replace_all": B}, ["path", "old_text", "new_text"]),
+                          self.edit_file, risky=True))
+        registry.add(Tool("write_file", "Create a file or replace its whole content. The user must approve it.",
+                          obj({"path": S, "content": S}, ["path", "content"]), self.write_file, risky=True))
+        registry.add(Tool("run_tests", "Run the project's test suite (auto-detected), optionally for one file or test. The user must approve it.",
+                          obj({"target": {**S, "description": "Optional test file or test id"}}), self.run_tests,
+                          risky=True))
+        registry.add(Tool("run_command", "Run a shell command in the repo root, e.g. a build or linter. The user must approve it. Secrets are removed from its environment.",
+                          obj({"command": S, "timeout": I}, ["command"]), self.run_command, risky=True))
