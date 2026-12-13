@@ -93,6 +93,9 @@ devpilot review                               # uncommitted changes
 devpilot review --base main                   # your whole branch
 devpilot review --staged
 
+devpilot pr 42                                # review GitHub pull request 42: its diff and its checks
+devpilot pr 42 --post                         # then post the review on the PR (always asks first)
+
 devpilot deploy                               # what's broken right now, and why?
 devpilot deploy "production 500s on /api/chat since this morning"
 
@@ -113,7 +116,7 @@ Each integration turns on when its variables are set. Tokens are read from the e
 | Vercel | `VERCEL_TOKEN`, optional `VERCEL_TEAM_ID`, `VERCEL_PROJECT` | Vercel account settings, Tokens |
 | Supabase | `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` | Supabase account, Access Tokens; the ref is in the project URL |
 | Netlify | `NETLIFY_AUTH_TOKEN`, optional `NETLIFY_SITE_ID` | Netlify user settings, Applications, Personal access tokens; the site id is in Site configuration, or comes from `.netlify/state.json` after `netlify link` |
-| GitHub Actions | `GITHUB_TOKEN` (or `GH_TOKEN`) | a fine-grained token with Actions read access, or `gh auth token` |
+| GitHub Actions and pull requests | `GITHUB_TOKEN` (or `GH_TOKEN`) | a fine-grained token with read access to the repo's Actions, pull requests and commit statuses (and write access to pull requests for `devpilot pr --post`), or `gh auth token` |
 | Sentry | `SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, optional `SENTRY_PROJECT`, `SENTRY_URL` for self-hosted | Sentry, Settings, Auth Tokens, with the `event:read`, `project:read` and `org:read` scopes |
 
 What the agent can read:
@@ -122,13 +125,14 @@ What the agent can read:
 - **Supabase:** project and service health, and recent logs per source (`edge_logs`, `postgres_logs`, `auth_logs`, `function_logs` and more), errors only by default, plus custom read-only log SQL
 - **Netlify:** sites, recent deploys by state, and a deploy's error message, commit and build summary
 - **GitHub Actions:** recent runs, and for a failed run the failing jobs, steps and the part of the log around the first error
+- **GitHub pull requests:** a pull request's description, branches and size, its changed files with their diffs, and its check runs and commit statuses. `devpilot pr` only reads; with `--post` it shows you the review and posts it as a comment only after you type `y`, even with `--yes`
 - **Sentry:** issues for a project or the whole organization (unresolved, last 24 hours by default), and an issue's latest event with the exception, the in-app stack frames with `file:line`, and the release
 
 All deploy tools are read-only. devpilot never redeploys, rolls back or changes settings.
 
 ## Safety
 
-- **Read-only modes.** `ask`, `explain`, `plan`, `review`, `deploy` and `commit` get no edit or shell tools at all.
+- **Read-only modes.** `ask`, `explain`, `plan`, `review`, `pr`, `deploy` and `commit` get no edit or shell tools at all.
 - **Approval before anything changes.** `edit_file`, `write_file`, `run_tests` and `run_command` show a preview (a coloured diff for edits) and wait for `y`, `n` or `a` (always for this tool). If you say no, you can tell the agent what to do instead.
 - **`--yes` has limits.** It approves routine edits and commands, but destructive commands (`rm -rf`, `git push`, `git reset --hard`, `sudo`, `curl | sh`, deploys, `drop table` and similar) still ask a person, and are refused when nobody is at the terminal.
 - **Sandboxed paths.** Every path must stay inside the repository.
@@ -167,6 +171,5 @@ The tests need no network access and no API keys. A scripted fake model drives t
 
 ## Ideas for next steps
 
-- `devpilot pr`: open a pull request with the review and commit message
 - Watch mode for `deploy` that alerts when a new deployment fails
 - More integrations: Railway, Fly.io, Azure App Service

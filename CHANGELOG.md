@@ -18,6 +18,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 - Model choice from any provider: 18 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
 - Answers stream as the model writes them, for OpenAI-compatible and Anthropic providers, with tool calls rebuilt from their pieces and a fallback for providers that don't stream; `--stream`, `--no-stream` and `DEVPILOT_STREAM` (fixes #19)
 - Read-only Netlify tools (sites, deploys, a deploy's error) and Sentry tools (issues, an issue's latest exception and stack frames), each registered only when its token is set (fixes #23)
+- `devpilot pr [number]` reviews a GitHub pull request from its diff and check results, read-only; `--post` posts the review as a comment only after a person approves it, even with `--yes` (fixes #21)
 - `devpilot providers` lists every provider and whether its key is set; `devpilot models` lists the models a provider offers (fixes #28)
 
 ### Fixed - Unreleased

@@ -8,7 +8,7 @@ Before starting a task, read the [README](README.md) and the GitHub issue you ar
 - Run `pytest` before every commit. Tests never touch the network or a real model: use the fake model and fake transport in `tests/conftest.py`.
 - Never hardcode or commit API keys or tokens. Keys come from environment variables only (see `.env.example`), and `.env` stays out of git.
 - Every tool that changes files or runs commands goes through the approval gate (`devpilot/approval.py`). Never add a way around it.
-- Read-only modes (`ask`, `explain`, `plan`, `review`, `deploy`, `commit`) must never get risky tools.
+- Read-only modes (`ask`, `explain`, `plan`, `review`, `pr`, `deploy`, `commit`) must never get risky tools.
 - File tools stay inside the repository root and never read secret files. Tool output is redacted before it reaches the model or the terminal.
 - New dangerous command patterns go in `DANGEROUS_PATTERNS`, with a test.
 - Keep it simple: one OpenAI-compatible client for every provider that speaks that protocol, plus the native Anthropic client in `devpilot/llm.py`; small typed functions, no global mutable state. Add a provider as a preset in `devpilot/config.py`, not as a new client.

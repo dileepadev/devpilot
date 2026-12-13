@@ -58,6 +58,16 @@ MODES = {
         "each finding give path:line, what is wrong and a concrete fix. End with a one-line verdict: ready to "
         "merge, merge after small fixes, or needs work. Do not edit files."
     ),
+    "pr": (
+        "Review this GitHub pull request as a strict but helpful senior reviewer.\n\n{input}\n\n"
+        "Read the surrounding code in this repo where you need context (the repo may be on another branch, "
+        "so trust the diff above for what changed). If a check failed, find out why with ci_failed_jobs and "
+        "say whether this change caused it. Report, in order of severity: bugs and correctness problems, "
+        "security issues, missing error handling or edge cases, missing tests, and readability. For each "
+        "finding give path:line, what is wrong and a concrete fix. End with a one-line verdict: ready to "
+        "merge, merge after small fixes, or needs work. Write it as Markdown that reads well as a GitHub "
+        "review comment. Do not edit files."
+    ),
     "deploy": (
         "Act as a deploy doctor. {input}\n\n"
         "Check what is available: the latest Vercel or Netlify deployments (failed ones first), their build "
@@ -76,7 +86,7 @@ MODES = {
     "chat": "{input}",
 }
 
-READ_ONLY_MODES = {"ask", "explain", "plan", "review", "deploy", "commit"}
+READ_ONLY_MODES = {"ask", "explain", "plan", "review", "pr", "deploy", "commit"}
 
 
 def load_notes(root: Path, limit: int = 6000) -> str:

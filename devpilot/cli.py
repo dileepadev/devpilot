@@ -15,8 +15,8 @@ from devpilot.config import Config, ConfigError, all_providers, load_config
 from devpilot.http import HttpClient
 from devpilot.llm import ChatModel, LLMError, make_client
 from devpilot.prompts import READ_ONLY_MODES, system_prompt, task_prompt
-from devpilot.tools import Registry
-from devpilot.tools.deploy import register_deploy_tools
+from devpilot.tools import Registry, ToolError, redact
+from devpilot.tools.deploy import GitHubCITools, register_deploy_tools
 from devpilot.tools.repo import RepoTools
 from devpilot.ui import UI
 
@@ -29,6 +29,7 @@ EPILOG = """examples:
   devpilot fix                      # run the tests and fix what fails
   devpilot fix "login returns 500 when the email has a plus sign"
   devpilot review --base main       # review your branch before opening a PR
+  devpilot pr 42                    # review GitHub pull request 42 (--post to comment, asks first)
   devpilot deploy                   # why did the last deploy fail?
   devpilot commit --apply           # write a commit message for staged changes
   devpilot chat                     # interactive session with every tool
@@ -72,6 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
     review = add("review", "review your git changes like a senior engineer")
     review.add_argument("--staged", action="store_true", help="review only staged changes")
     review.add_argument("--base", help="review everything since this branch or commit, e.g. main")
+    pr = add("pr", "review a GitHub pull request: its diff and its checks (needs GITHUB_TOKEN)")
+    pr.add_argument("number", type=int, help="the pull request number")
+    pr.add_argument("--github-repo", metavar="OWNER/NAME",
+                    help="the GitHub repo (default: from the repo's 'origin' remote)")
+    pr.add_argument("--post", action="store_true",
+                    help="post the review on the pull request as a comment (always asks first)")
     add("deploy", "diagnose Vercel, Netlify, Supabase, CI and Sentry failures and map them to code").add_argument(
         "focus", nargs="*", help="optional focus, e.g. 'production 500s on /api/chat'")
     commit = add("commit", "write a commit message for staged changes")
@@ -104,6 +111,40 @@ def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n… (diff cut; use the git tool to read the rest)"
     return f"Here are the {label}:\n\n{stat}\n```diff\n{diff}\n```"
+
+
+def _pr_input(github: GitHubCITools, number: int, repo: str | None, secrets: list[str]) -> str:
+    details = github.pull_request(number, repo)
+    files = github.pull_files(number, repo)
+    text = f"{details}\n\n## Changes\n{files}"
+    if len(text) > MAX_DIFF_CHARS:
+        text = text[:MAX_DIFF_CHARS] + "\n… (cut; use gh_pull_files or read the files for the rest)"
+    return redact(text, secrets)
+
+
+REVIEW_FOOTER = "\n\n---\n_Review written by devpilot. A person approved posting it._"
+
+
+def _post_review(github: GitHubCITools, number: int, repo: str | None, answer: str, approver: Approver,
+                 ui: UI, secrets: list[str]) -> int:
+    body = redact(answer.strip(), secrets)
+    if not body:
+        ui.warn("The review is empty, so nothing was posted.")
+        return 1
+    body += REVIEW_FOOTER
+    # Posting speaks for you on GitHub, so it always asks a person, even with --yes.
+    ok, reason = approver.confirm("gh_post_review", f"post this review on pull request #{number}", body,
+                                  dangerous=True)
+    if not ok:
+        ui.warn(reason)
+        return 1
+    try:
+        url = github.post_review(number, body, repo)
+    except ToolError as e:
+        ui.error(str(e))
+        return 1
+    ui.answer(f"Posted the review: {url}")
+    return 0
 
 
 def want_stream(flag: bool | None, env: dict[str, str], ui: UI, command: str) -> bool:
@@ -285,6 +326,13 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
             if not text:
                 ui.answer("There are no changes to review.")
                 return 0
+        elif command == "pr":
+            if not cfg.integrations.github:
+                ui.error("Reviewing a pull request needs GITHUB_TOKEN (a token that can read the repo).")
+                return 2
+            http = http or HttpClient()
+            github = GitHubCITools(cfg.integrations, http, cfg.repo)
+            text = _pr_input(github, args.number, args.github_repo, cfg.secrets())
         elif command == "deploy":
             text = " ".join(args.focus) or "Find out whether anything is broken right now and why."
         elif command == "commit":
@@ -292,7 +340,7 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
             if not text:
                 ui.answer("Nothing is staged. Stage changes with 'git add' first.")
                 return 1
-    except ConfigError as e:
+    except (ConfigError, ToolError) as e:
         ui.error(str(e))
         return 1
 
@@ -324,6 +372,9 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
         ui.warn(f"Stopped at the step limit ({cfg.max_steps}). Use --max-steps to allow more.")
     if result.usage.get("total_tokens"):
         ui.info(f"{result.steps} steps · {result.usage['total_tokens']} tokens")
+
+    if command == "pr" and args.post:
+        return _post_review(github, args.number, args.github_repo, result.answer, approver, ui, cfg.secrets())
 
     if command == "commit" and args.apply:
         message = result.answer.strip().strip("`").strip()

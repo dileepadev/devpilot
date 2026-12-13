@@ -371,6 +371,85 @@ class GitHubCITools:
             window = lines[-int(n):]
         return "\n".join(window)
 
+    # ---------------------------------------------------- pull requests
+    def pull_request(self, number: int, repo: str | None = None) -> str:
+        """A pull request's summary, its description and the results of its checks."""
+        r = self._repo(repo)
+        pr = self._get(f"/repos/{r}/pulls/{int(number)}")
+        head = pr.get("head") or {}
+        base = pr.get("base") or {}
+        state = "merged" if pr.get("merged") else pr.get("state")
+        lines = [
+            f"# PR #{pr.get('number')}: {pr.get('title')}",
+            f"{r} | {state}{' (draft)' if pr.get('draft') else ''} | by {(pr.get('user') or {}).get('login')} | "
+            f"{head.get('ref')} -> {base.get('ref')} @ {(head.get('sha') or '')[:7]}",
+            f"{pr.get('commits')} commits, {pr.get('changed_files')} files, "
+            f"+{pr.get('additions')} -{pr.get('deletions')} | mergeable: {pr.get('mergeable_state') or 'unknown'}",
+            "",
+            "## Description",
+            _short(pr.get("body") or "(no description)", 3000),
+            "",
+            "## Checks",
+            self._checks(r, head.get("sha")),
+        ]
+        return "\n".join(lines)
+
+    def _checks(self, repo: str, sha: str | None) -> str:
+        if not sha:
+            return "(no head commit)"
+        rows = []
+        runs = self._get(f"/repos/{repo}/commits/{sha}/check-runs", {"per_page": 100}).get("check_runs", [])
+        for c in runs:
+            result = c.get("conclusion") or c.get("status")
+            line = f"- {c.get('name')}: {result}"
+            summary = (c.get("output") or {}).get("title")
+            if result not in ("success", "skipped", "neutral") and summary:
+                line += f" ({_short(summary, 120)})"
+            rows.append(line)
+        status = self._get(f"/repos/{repo}/commits/{sha}/status")
+        rows += [f"- {x.get('context')}: {x.get('state')}"
+                 + (f" ({_short(x['description'], 120)})" if x.get("description") and x.get("state") != "success" else "")
+                 for x in status.get("statuses", [])]
+        return "\n".join(rows) or "No checks reported for the head commit."
+
+    def pull_files(self, number: int, repo: str | None = None, max_patch_lines: int = 200) -> str:
+        """The files a pull request changes, each with its diff (cut to max_patch_lines)."""
+        r = self._repo(repo)
+        files: list[dict] = []
+        for page in range(1, 4):  # GitHub returns at most 3000 files; 300 is plenty for a review
+            batch = self._get(f"/repos/{r}/pulls/{int(number)}/files", {"per_page": 100, "page": page})
+            files += batch
+            if len(batch) < 100:
+                break
+        if not files:
+            return "The pull request changes no files."
+        limit = max(10, min(int(max_patch_lines), 1000))
+        parts = [f"{len(files)} changed files:"]
+        parts += [f"- {f.get('filename')} ({f.get('status')}, +{f.get('additions')} -{f.get('deletions')})" for f in files]
+        for f in files:
+            patch = f.get("patch")
+            if not patch:
+                parts.append(f"\n## {f.get('filename')}\n(no text diff: binary, renamed only, or too large)")
+                continue
+            plines = patch.splitlines()
+            more = f"\n… ({len(plines) - limit} more lines; read the file for the rest)" if len(plines) > limit else ""
+            parts.append(f"\n## {f.get('filename')}\n```diff\n" + "\n".join(plines[:limit]) + f"\n```{more}")
+        return "\n".join(parts)
+
+    def post_review(self, number: int, body: str, repo: str | None = None) -> str:
+        """Post a review comment on a pull request.
+
+        This is not a model tool: only the CLI calls it, after the Approver says yes.
+        """
+        r = self._repo(repo)
+        resp = self.http.request("POST", f"{GITHUB_API}/repos/{r}/pulls/{int(number)}/reviews",
+                                 headers=self._headers(), json_body={"body": body, "event": "COMMENT"})
+        try:
+            raise_for_status(resp)
+        except HttpError as e:
+            raise ToolError(f"GitHub API error {e.status}: {e}") from e
+        return (resp.json() or {}).get("html_url") or f"https://github.com/{r}/pull/{int(number)}"
+
     def register(self, registry: Registry) -> None:
         S, I = {"type": "string"}, {"type": "integer"}
 
@@ -381,6 +460,10 @@ class GitHubCITools:
                           obj({"repo": S, "branch": S, "status": S, "limit": I}), self.recent_runs, group="deploy"))
         registry.add(Tool("ci_failed_jobs", "Show the failed jobs and failing steps of a GitHub Actions run, with the relevant part of each job's log.",
                           obj({"run_id": I, "repo": S, "log_lines": I}, ["run_id"]), self.failed_jobs, group="deploy"))
+        registry.add(Tool("gh_pull_request", "Read a GitHub pull request: title, author, branches, size, description and check results.",
+                          obj({"number": I, "repo": S}, ["number"]), self.pull_request, group="deploy"))
+        registry.add(Tool("gh_pull_files", "List the files a GitHub pull request changes, each with its diff.",
+                          obj({"number": I, "repo": S, "max_patch_lines": I}, ["number"]), self.pull_files, group="deploy"))
 
 
 # --------------------------------------------------------------- Netlify
