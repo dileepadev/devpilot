@@ -314,7 +314,10 @@ def load_config(
     if not repo_path.is_dir():
         raise ConfigError(f"Repository path does not exist: {repo_path}")
 
-    steps = max_steps or int(_env(env, "DEVPILOT_MAX_STEPS") or 25)
+    try:
+        steps = max_steps or int(_env(env, "DEVPILOT_MAX_STEPS") or 25)
+    except ValueError:
+        raise ConfigError("DEVPILOT_MAX_STEPS must be a whole number, such as 25.") from None
 
     integrations = Integrations(
         vercel_token=_env(env, "VERCEL_TOKEN"),

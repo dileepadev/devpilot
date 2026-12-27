@@ -24,6 +24,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- A command that times out is stopped together with everything it started, and its output so far is kept; edits keep a file's `\r\n` line endings; output, diffs and file names that aren't plain ASCII or UTF-8 no longer break a tool or `review`; `review` also covers new files that git doesn't track yet; `commit --apply` drops a code fence around the message; and a wrong `DEVPILOT_MAX_STEPS` is explained (refs #16)
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
 
 ### Changed - Unreleased
