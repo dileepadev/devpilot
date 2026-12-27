@@ -24,6 +24,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- Secrets stay out of the model's context in more places: `search_code` never searches a secret file, whatever path, glob or link it is given; `review` and `commit` mask secrets in the diff, and leave secret files out of it; notes files that link out of the repository are ignored; and redaction also masks prefixed names (`DB_PASSWORD=`), quoted JSON values, passwords in URLs, private keys, more token shapes and every provider key that is set (refs #9)
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
 
 ### Changed - Unreleased
