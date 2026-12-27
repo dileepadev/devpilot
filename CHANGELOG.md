@@ -24,6 +24,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- A connection that is dropped or cut off, or an endpoint that doesn't answer with JSON, gives a clear error (after retries, where the request can be repeated) instead of a traceback; keys are never sent on to another host when a server redirects; models that reject `temperature` work; Anthropic models keep their tools in the final request at the step limit; and `chat` carries on after Ctrl+C during a tool call (refs #16)
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
 
 ### Changed - Unreleased

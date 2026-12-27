@@ -7,8 +7,8 @@ a fake transport, so the suite never touches the network.
 
 from __future__ import annotations
 
+import http.client
 import json
-import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,26 +57,60 @@ class StreamResponse:
 Transport = Callable[[Request], Response]
 
 
+# What a failed connection raises: refused, reset, dropped, timed out, or cut off part way.
+# urllib wraps only some of these in URLError (an OSError).
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
+
+_KEY_HEADERS = {"authorization", "api-key", "x-api-key"}
+
+
+def _unreachable(url: str, error: BaseException) -> HttpError:
+    reason = str(getattr(error, "reason", None) or error) or type(error).__name__
+    return HttpError(0, f"could not reach {urllib.parse.urlsplit(url).netloc}: {reason}")
+
+
+def _same_service(old: str, new: str) -> bool:
+    """Whether a redirect stays on the same scheme, host and port. Moving from http to https is fine too."""
+    default = {"http": 80, "https": 443}
+    a, b = urllib.parse.urlsplit(old), urllib.parse.urlsplit(new)
+    if a.hostname != b.hostname:
+        return False
+    ports = (a.port or default.get(a.scheme), b.port or default.get(b.scheme))
+    return (a.scheme == b.scheme and ports[0] == ports[1]) or (a.scheme, b.scheme, *ports) == ("http", "https", 80, 443)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
         return None
 
 
+class _KeepKeysHome(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but send a key only to the service it belongs to. urllib would pass it on to any host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not _same_service(req.full_url, new.full_url):
+            new.headers = {k: v for k, v in new.headers.items() if k.lower() not in _KEY_HEADERS}
+        return new
+
+
+def _open(req: urllib.request.Request, timeout: float, follow_redirects: bool = True) -> Any:
+    handler = _KeepKeysHome() if follow_redirects else _NoRedirect()
+    return urllib.request.build_opener(handler).open(req, timeout=timeout)
+
+
 def urllib_transport(req: Request) -> Response:
     """Default transport: urllib from the standard library."""
-    handlers = [] if req.follow_redirects else [_NoRedirect()]
-    opener = urllib.request.build_opener(*handlers)
     r = urllib.request.Request(req.url, data=req.body, headers=req.headers, method=req.method)
     try:
-        with opener.open(r, timeout=req.timeout) as resp:
+        with _open(r, req.timeout, req.follow_redirects) as resp:
             text = resp.read().decode("utf-8", errors="replace")
             return Response(resp.status, {k.lower(): v for k, v in resp.headers.items()}, text)
     except urllib.error.HTTPError as e:
         text = e.read().decode("utf-8", errors="replace") if e.fp else ""
         return Response(e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, text)
-    except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
-        reason = getattr(e, "reason", e)
-        raise HttpError(0, f"could not reach {urllib.parse.urlsplit(req.url).netloc}: {reason}") from e
+    except NETWORK_ERRORS as e:
+        raise _unreachable(req.url, e) from e
 
 
 class HttpClient:
@@ -122,21 +156,22 @@ class HttpClient:
             return StreamResponse(resp.status, resp.headers, iter(resp.text.splitlines()))
         r = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
         try:
-            resp = urllib.request.urlopen(r, timeout=timeout)  # noqa: S310 (the URL is the configured endpoint)
+            resp = _open(r, timeout)
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", errors="replace") if e.fp else ""
             return StreamResponse(e.code, {k.lower(): v for k, v in (e.headers or {}).items()},
                                   iter(text.splitlines()))
-        except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
-            reason = getattr(e, "reason", e)
-            raise HttpError(0, f"could not reach {urllib.parse.urlsplit(url).netloc}: {reason}") from e
+        except NETWORK_ERRORS as e:
+            raise _unreachable(url, e) from e
 
         def lines() -> Iterator[str]:
             try:
                 for raw in resp:
                     yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            except (socket.timeout, TimeoutError) as e:
+            except TimeoutError as e:
                 raise HttpError(0, f"the stream from {urllib.parse.urlsplit(url).netloc} went quiet") from e
+            except NETWORK_ERRORS as e:
+                raise HttpError(0, f"the stream from {urllib.parse.urlsplit(url).netloc} was cut off: {e}") from e
             finally:
                 resp.close()
 
@@ -173,7 +208,7 @@ class HttpClient:
         hdrs.update(headers or {})
         lines: list[str] = []
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=timeout) as resp:
+            with _open(urllib.request.Request(url, headers=hdrs), timeout) as resp:
                 for raw in resp:
                     lines.append(raw.decode("utf-8", errors="replace").rstrip("\n"))
                     if len(lines) >= max_lines:
@@ -181,11 +216,11 @@ class HttpClient:
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace") if e.fp else ""
             raise_for_status(Response(e.code, {}, body))
-        except (socket.timeout, TimeoutError):
+        except TimeoutError:
             pass  # a quiet stream: return what arrived
-        except urllib.error.URLError as e:
-            if not isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise HttpError(0, f"could not reach {urllib.parse.urlsplit(url).netloc}: {e.reason}") from e
+        except NETWORK_ERRORS as e:
+            if not lines and not isinstance(getattr(e, "reason", None), TimeoutError):
+                raise _unreachable(url, e) from e
         return lines
 
 
