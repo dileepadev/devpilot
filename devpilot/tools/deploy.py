@@ -16,6 +16,7 @@ from typing import Any
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError, iter_ndjson, raise_for_status
 from devpilot.tools import Registry, Tool, ToolError
+from devpilot.tools.repo import is_secret_file
 
 VERCEL_API = "https://api.vercel.com"
 SUPABASE_API = "https://api.supabase.com"
@@ -428,6 +429,9 @@ class GitHubCITools:
         parts += [f"- {f.get('filename')} ({f.get('status')}, +{f.get('additions')} -{f.get('deletions')})" for f in files]
         for f in files:
             patch = f.get("patch")
+            if is_secret_file(Path(f.get("filename") or "")):
+                parts.append(f"\n## {f.get('filename')}\n(not shown: it looks like a secrets file)")
+                continue
             if not patch:
                 parts.append(f"\n## {f.get('filename')}\n(no text diff: binary, renamed only, or too large)")
                 continue

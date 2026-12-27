@@ -24,8 +24,13 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- The read-only `git` tool refuses options that write a file, run a program or read outside the repository or a secret file, and `git branch` and `git tag` only list; the dangerous-command list also catches `rm --recursive --force`, git global options such as `git -C . push`, `vercel --prod`, `netlify deploy`, `gh` commands that post to GitHub and more package publishers (refs #9)
+- Secrets stay out of the model's context in more places: `search_code` never searches a secret file, whatever path, glob or link it is given; `review` and `commit` mask secrets in the diff, and leave secret files out of it; notes files that link out of the repository are ignored; and redaction also masks prefixed names (`DB_PASSWORD=`), quoted JSON values, passwords in URLs, private keys, more token shapes and every provider key that is set (refs #9)
+- A connection that is dropped or cut off, or an endpoint that doesn't answer with JSON, gives a clear error (after retries, where the request can be repeated) instead of a traceback; keys are never sent on to another host when a server redirects; models that reject `temperature` work; Anthropic models keep their tools in the final request at the step limit; and `chat` carries on after Ctrl+C during a tool call (refs #16)
+- A command that times out is stopped together with everything it started, and its output so far is kept; edits keep a file's `\r\n` line endings; output, diffs and file names that aren't plain ASCII or UTF-8 no longer break a tool or `review`; `review` also covers new files that git doesn't track yet; `commit --apply` drops a code fence around the message; and a wrong `DEVPILOT_MAX_STEPS` is explained (refs #16)
 - GitHub repositories with a dot in the name, such as `next.js`, are found from the `origin` remote; Sentry issues for one project work with every period, not only `24h` and `14d`; and `deploy --watch` no longer explains old failures of a service that could not be reached at the first check (refs #11)
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
+- Python tests run with `python3` where there is no `python` command, as on macOS, Debian and Ubuntu, instead of failing with `python: not found` (fixes #37)
 
 ### Changed - Unreleased
 
