@@ -35,6 +35,14 @@ SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template"}
 
 GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "branch", "ls-files", "rev-parse", "shortlog",
                  "describe", "remote", "tag", "grep"}
+# Options that make a read-only git command write a file (--output), run a program
+# (--open-files-in-pager), or read files outside the repository or that git ignores, such as .env.
+# Git accepts any unique prefix of a long option, so prefixes are refused too.
+GIT_UNSAFE_OPTIONS = ("--output", "--open-files-in-pager", "--no-index", "--untracked", "--no-exclude-standard",
+                      "--contents", "--ignore-revs-file")
+# Short forms: grep -O runs a program, grep -f and blame -S read a file.
+GIT_UNSAFE_SHORT = {"grep": "Of", "blame": "S"}
+GIT_SHORT_WITH_VALUE = "eABCmL"  # the rest of the argument is the option's value
 
 MAX_READ_LINES = 400
 MAX_FILE_BYTES = 2_000_000
@@ -191,7 +199,43 @@ class RepoTools:
             raise ToolError("only 'git remote -v', 'show' and 'get-url' are allowed")
         if parts[0] in {"branch", "tag"} and any(a.startswith("-d") or a.startswith("-D") or a in {"-m", "-M", "--delete"} for a in parts[1:]):
             raise ToolError(f"changing {parts[0]}es is not allowed here")
+        self._check_git_args(parts[0], parts[1:])
+        if parts[0] in {"branch", "tag"} and parts[1:] != ["--show-current"]:
+            parts.insert(1, "--list")  # names are patterns to list, never a new branch or tag
         return self._run(["git", "--no-pager", *parts], timeout=60)
+
+    def _check_git_args(self, sub: str, args: list[str]) -> None:
+        """Refuse git options that write, run a program or read outside the repository, and such paths."""
+        paths_only = False
+        for arg in args:
+            if paths_only or arg == "--" or not arg.startswith("-"):
+                paths_only = paths_only or arg == "--"
+                if arg != "--":
+                    self._check_git_path(arg)
+                continue
+            name, _, value = arg.partition("=")
+            if name.startswith("--"):
+                if any(opt.startswith(name) for opt in GIT_UNSAFE_OPTIONS):
+                    raise ToolError(f"git {sub} {name} is not allowed here: it can write files, run programs or read "
+                                    "outside the repository. Use read_file or search_code, or run_command (it asks the user first).")
+                if value:
+                    self._check_git_path(value)
+                continue
+            for ch in arg[1:]:
+                if ch in GIT_UNSAFE_SHORT.get(sub, ""):
+                    raise ToolError(f"git {sub} -{ch} is not allowed here: it runs a program or reads a file.")
+                if ch in GIT_SHORT_WITH_VALUE:
+                    break
+
+    def _check_git_path(self, value: str) -> None:
+        """Refuse an existing path that is outside the repository or a secret file: git would read it."""
+        if not os.path.lexists(self.root / value):
+            return  # a revision, a pattern or a missing file
+        p = (self.root / value).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise ToolError(f"'{value}' is outside the repository; only files under {self.root} are allowed.")
+        if is_secret_file(p):
+            raise ToolError(f"{value} looks like a secrets file, so devpilot does not read it.")
 
     def project_info(self) -> str:
         """Detect languages, package managers, scripts and test commands."""
