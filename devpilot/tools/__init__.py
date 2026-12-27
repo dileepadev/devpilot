@@ -69,27 +69,41 @@ def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     return f"{head}\n\n… [{len(text) - limit} characters cut] …\n\n{tail}"
 
 
-_SECRET_PATTERNS = [
-    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
-    re.compile(r"\bsbp_[A-Za-z0-9]{20,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),  # JWTs
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|token)(\s*[=:]\s*)(['\"]?)[^\s'\"]{6,}"),
-]
+# Names that hold a secret, with any prefix: password, DB_PASSWORD, stripe_secret_key, apiKey, access_token.
+_SECRET_NAME = r"(?:password|passwd|secret|(?:secret|access|private|api)[_-]?key|token)"
+
+# (pattern, replacement). Each pattern starts at a fixed prefix or at the start of a word, so matching
+# stays fast on long lines.
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [(re.compile(p), r) for p, r in [
+    # Private keys: the base64 lines after the header, also behind line numbers, diff signs or "\n" escapes
+    (r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)(?:(?:\s|\\[rn]|[+|\-]|\b\d+\b)*[A-Za-z0-9+/=]{16,})+", r"\1[REDACTED]"),
+    # Tokens with a known shape
+    (r"\b(?:sk|pk|rk|csk)-[A-Za-z0-9_\-]{16,}", "[REDACTED]"),                       # OpenAI, Anthropic, Cerebras
+    (r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|\bwhsec_[A-Za-z0-9+/=]{16,}", "[REDACTED]"),  # Stripe
+    (r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bglpat-[\w\-]{20,}", "[REDACTED]"),
+    (r"\bAIza[0-9A-Za-z_\-]{30,}", "[REDACTED]"),                                    # Google
+    (r"\bgsk_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{20,}|\bfw_[A-Za-z0-9]{20,}|\bxai-[A-Za-z0-9]{20,}", "[REDACTED]"),
+    (r"\bsbp_[A-Za-z0-9]{20,}|\bsb_secret_[\w\-]{16,}", "[REDACTED]"),               # Supabase
+    (r"\bnfp_[A-Za-z0-9]{20,}|\bsntry[su]_[\w+/=\-]{20,}|\bvc[aikpr]_[A-Za-z0-9]{20,}", "[REDACTED]"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[a-z]-[A-Za-z0-9\-]{10,}|\bnpm_[A-Za-z0-9]{36}", "[REDACTED]"),
+    (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED]"),  # JWTs
+    (r"(?i)(bearer\s+)[A-Za-z0-9._\-]{16,}", r"\1[REDACTED]"),
+    # The password in a URL: postgres://user:password@host
+    (r"(://[^\s:/@'\"]*:)(?!\$[{(]|[<{])[^\s@/'\"]+(?=@)", r"\1[REDACTED]"),
+    # password = value, token: value
+    (r"(?i)\b(password|passwd|secret|api[_-]?key|token)(\s*[=:]\s*)(['\"]?)[^\s'\"]{6,}", r"\1\2\3[REDACTED]"),
+    # "db_password": "value", stripeSecretKey = 'value': any prefix, when the value is a quoted literal
+    (rf"(?i)((?<![\w-])[\w-]*{_SECRET_NAME}['\"]?\s*[=:]\s*)(['\"])[^\s'\"]{{6,}}(?=['\"])", r"\1\2[REDACTED]"),
+    # DB_PASSWORD=value, as in .env files and shell scripts, but not DB_PASSWORD=${OTHER} or $(command)
+    (r"((?<!\w)[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|(?:SECRET|ACCESS|PRIVATE|API)_?KEY|TOKEN)=['\"]?)(?!\$[{(])[^\s'\"]{6,}",
+     r"\1[REDACTED]"),
+]]
 
 
 def redact(text: str, known_secrets: list[str] | None = None) -> str:
     """Mask secrets before text is sent to the model."""
     for secret in known_secrets or []:
         text = text.replace(secret, "[REDACTED]")
-    for pat in _SECRET_PATTERNS:
-        if pat.groups >= 3:
-            text = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED]", text)
-        elif pat.groups == 1:
-            text = pat.sub(lambda m: f"{m.group(1)}[REDACTED]", text)
-        else:
-            text = pat.sub("[REDACTED]", text)
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
     return text

@@ -28,8 +28,9 @@ IGNORED_DIRS = {
 }
 
 SECRET_FILE_PATTERNS = [
-    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore",
+    ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore",
     "credentials.json", "service-account*.json", ".npmrc", ".pypirc", ".netrc",
+    ".git-credentials",
 ]
 SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template"}
 
@@ -49,10 +50,10 @@ MAX_FILE_BYTES = 2_000_000
 
 
 def is_secret_file(path: Path) -> bool:
-    name = path.name
+    name = path.name.lower()  # macOS and Windows open .ENV as .env
     if name in SECRET_FILE_ALLOW:
         return False
-    return any(fnmatch.fnmatch(name, pat) for pat in SECRET_FILE_PATTERNS)
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_FILE_PATTERNS)
 
 
 def python_command() -> str:
@@ -136,7 +137,7 @@ class RepoTools:
 
     def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
         p = self.resolve(path)
-        if is_secret_file(p):
+        if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not read it.")
         if not p.is_file():
             raise ToolError(f"{path} is not a file")
@@ -156,16 +157,18 @@ class RepoTools:
     def search_code(self, pattern: str, path: str = ".", glob: str | None = None, max_results: int = 60,
                     ignore_case: bool = False) -> str:
         base = self.resolve(path)
+        if is_secret_file(Path(path)) or is_secret_file(base):
+            raise ToolError(f"{path} looks like a secrets file, so devpilot does not search it.")
         max_results = max(1, min(int(max_results), 300))
         if shutil.which("rg"):
             args = ["rg", "--line-number", "--no-heading", "--color=never", "--max-columns=300",
                     "--max-count=20"]
             if ignore_case:
                 args.append("-i")
-            for pat in SECRET_FILE_PATTERNS:
-                args += ["--glob", f"!{pat}"]
             if glob:
                 args += ["--glob", glob]
+            for pat in SECRET_FILE_PATTERNS:  # after the caller's glob: ripgrep follows the last one that matches
+                args += ["--iglob", f"!{pat}"]
             args += ["-e", pattern, "--", self.rel(base)]
             proc = subprocess.run(args, cwd=self.root, capture_output=True, text=True)
             if proc.returncode == 2:
@@ -177,11 +180,13 @@ class RepoTools:
             except re.error as e:
                 raise ToolError(f"invalid regex: {e}") from e
             hits = []
-            for dirpath, dirnames, filenames in os.walk(base):
+            walk = [(str(base.parent), [], [base.name])] if base.is_file() else os.walk(base)
+            for dirpath, dirnames, filenames in walk:
                 dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
                 for f in sorted(filenames):
                     fp = Path(dirpath) / f
-                    if is_secret_file(fp) or (glob and not fnmatch.fnmatch(f, glob)):
+                    # Like ripgrep, don't follow links: they can lead to a secret file or out of the repository.
+                    if fp.is_symlink() or is_secret_file(fp) or (glob and not fnmatch.fnmatch(f, glob)):
                         continue
                     try:
                         text = fp.read_text(encoding="utf-8")
@@ -319,7 +324,7 @@ class RepoTools:
 
     def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
         p = self.resolve(path)
-        if is_secret_file(p):
+        if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not edit it.")
         if not p.is_file():
             raise ToolError(f"{path} does not exist. Use write_file to create a new file.")
@@ -339,7 +344,7 @@ class RepoTools:
 
     def write_file(self, path: str, content: str) -> str:
         p = self.resolve(path)
-        if is_secret_file(p):
+        if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not write it.")
         before = p.read_text(encoding="utf-8") if p.is_file() else ""
         rel = self.rel(p)
