@@ -104,6 +104,18 @@ def test_source_errors_are_shown_once_and_watching_goes_on(ui):
     assert err.count("Could not check Vercel") == 1 and "reachable again" in err
 
 
+def test_source_that_is_down_at_the_start_gets_its_own_baseline(ui):
+    pages = [OSError("no network"), [dep("old", FAILED)], [dep("new", FAILED), dep("old", FAILED)]]
+
+    def late():
+        page = pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
+    w = Watcher({"Netlify": lambda: [], "Vercel": late}, ui)
+    assert [[d.id for d in w.check()] for _ in range(3)] == [[], [], ["new"]]
+
+
 def test_watch_sleeps_a_safe_interval_and_stops(ui):
     clock = Clock()
     explained = []

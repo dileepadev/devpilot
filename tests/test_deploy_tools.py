@@ -1,3 +1,4 @@
+import subprocess
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -136,9 +137,18 @@ def test_github_failed_jobs_reads_log_without_forwarding_token(tmp_path):
 
 
 def test_detect_github_repo(repo):
-    import subprocess
     subprocess.run(["git", "remote", "add", "origin", "git@github.com:octo/hello-world.git"], cwd=repo, check=True)
     assert detect_github_repo(repo) == "octo/hello-world"
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("git@github.com:vercel/next.js.git", "vercel/next.js"), ("https://github.com/octo/octo.github.io", "octo/octo.github.io"),
+    ("https://github.com/octo/app/", "octo/app"), ("ssh://git@github.com/octo/app.git", "octo/app"),
+    ("https://gitlab.com/octo/app.git", None),
+])
+def test_detect_github_repo_from_any_remote_url(repo, url, expected):
+    subprocess.run(["git", "remote", "add", "origin", url], cwd=repo, check=True)
+    assert detect_github_repo(repo) == expected
 
 
 def test_register_only_configured_integrations(tmp_path):

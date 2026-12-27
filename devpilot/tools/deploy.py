@@ -300,7 +300,7 @@ def detect_github_repo(root: Path) -> str | None:
                              timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.search(r"github\.com[:/]([^/]+)/([^/.]+?)(?:\.git)?$", url)
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url)  # names can have dots: next.js
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
@@ -584,9 +584,9 @@ class SentryTools:
         project = project or self.project
         params = {"query": query, "statsPeriod": period, "sort": sort, "limit": max(1, min(int(limit), 50))}
         if project:
-            data = self._get(f"/projects/{self.org}/{project}/issues/", params)
-        else:
-            data = self._get(f"/organizations/{self.org}/issues/", params)
+            params["project"] = project
+        # Not /projects/{org}/{project}/issues/: it is deprecated and accepts only 24h and 14d.
+        data = self._get(f"/organizations/{self.org}/issues/", params)
         rows = [
             f"- {x.get('id')} {x.get('shortId') or ''} | {x.get('level')} | {_short(x.get('title'), 120)} | "
             f"in {x.get('culprit') or 'n/a'} | {x.get('count')} events, {x.get('userCount')} users | "
