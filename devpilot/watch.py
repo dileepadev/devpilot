@@ -143,7 +143,7 @@ class Watcher:
         self.done: set[str] = set()  # deployments already reported (or finished before we started)
         self.running: set[str] = set()
         self.errors: dict[str, str] = {}  # last error per source, so it is shown once
-        self.first = True
+        self.known: set[str] = set()  # sources that have answered once, so their old failures are not news
 
     def check(self) -> list[Deployment]:
         """One check of every source. Returns the deployments that have newly failed."""
@@ -161,22 +161,22 @@ class Watcher:
                 self.ui.info(f"{name} is reachable again.")
                 del self.errors[name]
             for d in reversed(items):  # oldest first, so reports come in order
-                failed += self._see(d)
-        self.first = False
+                failed += self._see(d, first=name not in self.known)
+            self.known.add(name)
         return failed
 
-    def _see(self, d: Deployment) -> list[Deployment]:
+    def _see(self, d: Deployment, first: bool) -> list[Deployment]:
         if d.key in self.done:
             return []
         if d.status == RUNNING:
             if d.key not in self.running:
                 self.running.add(d.key)
-                if not self.first:
+                if not first:
                     self.ui.info(f"{d.source}: {d.label} started ({d.raw_state}).")
             return []
         self.done.add(d.key)
         self.running.discard(d.key)
-        if self.first:
+        if first:
             return []  # finished before we started watching
         if d.status == FAILED:
             self.ui.warn(f"{d.source}: {d.label} failed ({d.raw_state}).")

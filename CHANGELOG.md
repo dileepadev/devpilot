@@ -24,6 +24,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- GitHub repositories with a dot in the name, such as `next.js`, are found from the `origin` remote; Sentry issues for one project work with every period, not only `24h` and `14d`; and `deploy --watch` no longer explains old failures of a service that could not be reached at the first check (refs #11)
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
 
 ### Changed - Unreleased

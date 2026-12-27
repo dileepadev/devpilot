@@ -68,15 +68,15 @@ def test_netlify_auth_error_hint(tmp_path):
 
 # ---------------------------------------------------------------- Sentry
 def test_sentry_issues_for_project():
-    t = FakeTransport({"/projects/acme/web/issues/": [
+    t = FakeTransport({"/organizations/acme/issues/": [
         {"id": "42", "shortId": "WEB-1A", "level": "error", "title": "TypeError: cart is undefined",
          "culprit": "app/cart.ts in total", "count": "310", "userCount": 88, "lastSeen": "2026-12-13T08:01:00Z",
          "firstSeen": "2026-12-13T06:00:00Z"}]})
     out = SentryTools(SENTRY, HttpClient(t)).issues()
     assert "42 WEB-1A | error | TypeError: cart is undefined | in app/cart.ts in total | 310 events, 88 users" in out
     req = t.requests[0]
-    assert req.url.startswith("https://sentry.io/api/0/projects/acme/web/issues/")
-    assert qs(req) == {"query": "is:unresolved", "statsPeriod": "24h", "sort": "date", "limit": "10"}
+    assert req.url.startswith("https://sentry.io/api/0/organizations/acme/issues/")
+    assert qs(req) == {"query": "is:unresolved", "statsPeriod": "24h", "sort": "date", "limit": "10", "project": "web"}
     assert req.headers["Authorization"] == "Bearer sntrys_token_123456789"
 
 
@@ -85,7 +85,16 @@ def test_sentry_org_wide_and_self_hosted():
     t = FakeTransport({"/organizations/acme/issues/": []})
     out = SentryTools(integ, HttpClient(t)).issues(period="7d")
     assert t.requests[0].url.startswith("https://sentry.example.com/api/0/organizations/acme/issues/")
-    assert "last 7d" in out
+    assert "last 7d" in out and "project" not in qs(t.requests[0])
+
+
+@pytest.mark.parametrize("period", ["1h", "7d", "30d"])
+def test_sentry_project_works_with_every_period(period):
+    """The older /projects/ endpoint answers 400 to anything but 24h and 14d."""
+    t = FakeTransport({"/projects/": Response(400, {}, '{"detail": "Invalid stats_period"}'),
+                       "/organizations/acme/issues/": []})
+    SentryTools(SENTRY, HttpClient(t)).issues(period=period)
+    assert qs(t.requests[0])["statsPeriod"] == period and qs(t.requests[0])["project"] == "web"
 
 
 def test_sentry_rejects_bad_period():
