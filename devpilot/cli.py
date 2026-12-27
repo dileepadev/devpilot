@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -111,7 +112,8 @@ def _interval(value: str) -> float:
 
 
 def _git(cfg: Config, *args: str) -> str:
-    proc = subprocess.run(["git", "--no-pager", *args], cwd=cfg.repo, capture_output=True, text=True)
+    proc = subprocess.run(["git", "--no-pager", *args], cwd=cfg.repo, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise ConfigError(proc.stderr.strip() or f"git {' '.join(args)} failed")
     return proc.stdout
@@ -141,6 +143,23 @@ def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n… (diff cut; use the git tool to read the rest)"
     return redact(f"Here are the {label}:\n\n{stat}\n```diff\n{diff}\n```", cfg.secrets())
+
+
+def _untracked(cfg: Config) -> str:
+    """New files that git doesn't track yet: a diff leaves them out, so the reviewer has to be told."""
+    names = [n for n in _git(cfg, "ls-files", "-z", "--others", "--exclude-standard", "--full-name").split("\0") if n]
+    if not names:
+        return ""
+    more = f"\n… and {len(names) - 50} more" if len(names) > 50 else ""
+    return "New files, not in the diff. Read each one with read_file and review it too:\n\n" \
+        + "\n".join(f"- {n}" for n in names[:50]) + more
+
+
+def _commit_message(answer: str) -> str:
+    """The message without the code fence that some models put around it."""
+    text = answer.strip()
+    fenced = re.fullmatch(r"```[\w-]*\n(.*?)\n?```", text, re.DOTALL)
+    return (fenced.group(1) if fenced else text.strip("`")).strip()
 
 
 def _pr_input(github: GitHubCITools, number: int, repo: str | None, secrets: list[str]) -> str:
@@ -376,6 +395,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
                 mode = "fix_tests"
         elif command == "review":
             text = _diff_input(cfg, args.staged, args.base)
+            if not args.staged and not args.base:
+                text = "\n\n".join(part for part in (text, _untracked(cfg)) if part)
             if not text:
                 ui.answer("There are no changes to review.")
                 return 0
@@ -432,7 +453,7 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
         return _post_review(github, args.number, args.github_repo, result.answer, approver, ui, cfg.secrets())
 
     if command == "commit" and args.apply:
-        message = result.answer.strip().strip("`").strip()
+        message = _commit_message(result.answer)
         ok, reason = approver.confirm("git_commit", "commit the staged changes with this message", message)
         if not ok:
             ui.warn(reason)

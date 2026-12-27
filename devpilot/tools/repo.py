@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -65,6 +66,36 @@ def python_command() -> str:
     return "python" if shutil.which("python") or not shutil.which("python3") else "python3"
 
 
+def _stop(proc: subprocess.Popen) -> None:
+    """Kill a command and everything it started, such as a dev server behind npm."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (AttributeError, OSError):  # Windows has no process groups; or it has just ended
+        proc.kill()
+
+
+def _read_text(p: Path) -> tuple[str, str]:
+    """A file's text for editing, and its line ending, so that writing it back keeps the line ending.
+
+    A file that uses \\r\\n throughout is read with \\n, which is what the model sees and sends. A file that
+    mixes them is left as it is.
+    """
+    try:
+        text = p.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolError(f"{p.name} is not UTF-8 text, so devpilot does not change it.") from None
+    crlf = text.count("\r\n")
+    if crlf and crlf == text.count("\n"):
+        return text.replace("\r\n", "\n"), "\r\n"
+    return text, "\n"
+
+
+def _write_text(p: Path, text: str, newline: str) -> None:
+    if newline == "\r\n":
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    p.write_bytes(text.encode("utf-8"))
+
+
 class RepoTools:
     def __init__(self, root: Path, approver: Approver, test_command: str | None = None,
                  command_timeout: int = 180, secret_env: list[str] | None = None):
@@ -90,18 +121,31 @@ class RepoTools:
         return env
 
     def _run(self, args: list[str] | str, shell: bool = False, timeout: int | None = None) -> str:
+        limit = timeout or self.command_timeout
         try:
-            proc = subprocess.run(
-                args, cwd=self.root, shell=shell, capture_output=True, text=True,
-                timeout=timeout or self.command_timeout, env=self._safe_env(), stdin=subprocess.DEVNULL,
+            # Its own session, so a timeout or Ctrl+C can stop everything it started, not only the shell.
+            proc = subprocess.Popen(
+                args, cwd=self.root, shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=self._safe_env(),
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired as e:
-            out = (e.stdout or "") if isinstance(e.stdout, str) else ""
-            return f"Timed out after {timeout or self.command_timeout}s.\n{out}"
         except FileNotFoundError as e:
             raise ToolError(f"command not found: {e.filename}") from e
-        output = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr.strip() else "")
-        return f"exit code {proc.returncode}\n{output.strip()}"
+        status = "exit code {}"
+        try:
+            out, err = proc.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            _stop(proc)
+            status = f"Timed out after {limit}s, so the command was stopped."
+            try:
+                out, err = proc.communicate(timeout=5)  # what it printed before that
+            except subprocess.TimeoutExpired:  # something it started is still holding the output open
+                out, err = "", ""
+        except BaseException:
+            _stop(proc)
+            raise
+        output = out + (("\n[stderr]\n" + err) if err.strip() else "")
+        return f"{status.format(proc.returncode)}\n{output.strip()}"
 
     def _is_git_repo(self) -> bool:
         return (self.root / ".git").exists()
@@ -114,11 +158,11 @@ class RepoTools:
         files: list[str] = []
         if self._is_git_repo() and shutil.which("git"):
             proc = subprocess.run(
-                ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", self.rel(base)],
-                cwd=self.root, capture_output=True, text=True,
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", self.rel(base)],
+                cwd=self.root, capture_output=True,
             )
-            if proc.returncode == 0:
-                files = [f for f in proc.stdout.splitlines() if f]
+            if proc.returncode == 0:  # -z: git would quote names such as café.py otherwise
+                files = [os.fsdecode(f) for f in proc.stdout.split(b"\0") if f]
         if not files:
             for dirpath, dirnames, filenames in os.walk(base):
                 dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
@@ -170,8 +214,9 @@ class RepoTools:
             for pat in SECRET_FILE_PATTERNS:  # after the caller's glob: ripgrep follows the last one that matches
                 args += ["--iglob", f"!{pat}"]
             args += ["-e", pattern, "--", self.rel(base)]
-            proc = subprocess.run(args, cwd=self.root, capture_output=True, text=True)
-            if proc.returncode == 2:
+            proc = subprocess.run(args, cwd=self.root, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace")
+            if proc.returncode == 2 and not proc.stdout:  # with results, 2 only means a file could not be read
                 raise ToolError(proc.stderr.strip() or "search failed")
             hits = proc.stdout.splitlines()
         else:
@@ -328,7 +373,9 @@ class RepoTools:
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not edit it.")
         if not p.is_file():
             raise ToolError(f"{path} does not exist. Use write_file to create a new file.")
-        before = p.read_text(encoding="utf-8")
+        before, newline = _read_text(p)
+        if newline == "\r\n":
+            old_text, new_text = old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n")
         count = before.count(old_text)
         if not old_text or count == 0:
             raise ToolError("old_text was not found. Read the file again and copy the exact text, including spaces.")
@@ -339,21 +386,21 @@ class RepoTools:
         ok, reason = self.approver.confirm("edit_file", f"edit {rel}", self._preview_diff(rel, before, after))
         if not ok:
             return reason
-        p.write_text(after, encoding="utf-8")
+        _write_text(p, after, newline)
         return f"Edited {rel} ({count if replace_all else 1} replacement)."
 
     def write_file(self, path: str, content: str) -> str:
         p = self.resolve(path)
         if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not write it.")
-        before = p.read_text(encoding="utf-8") if p.is_file() else ""
+        before, newline = _read_text(p) if p.is_file() else ("", "\n")
         rel = self.rel(p)
         verb = "overwrite" if p.exists() else "create"
         ok, reason = self.approver.confirm("write_file", f"{verb} {rel}", self._preview_diff(rel, before, content))
         if not ok:
             return reason
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        _write_text(p, content, newline)
         return f"Wrote {rel} ({len(content.splitlines())} lines)."
 
     def run_command(self, command: str, timeout: int | None = None) -> str:
