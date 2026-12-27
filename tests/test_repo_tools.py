@@ -1,3 +1,7 @@
+import os
+import sys
+from pathlib import Path
+
 import pytest
 
 from devpilot.approval import Approver
@@ -65,6 +69,45 @@ def test_git_read_only_allowed_and_writes_blocked(repo, ui):
             t.git(bad)
 
 
+@pytest.mark.parametrize("args", [
+    "diff --output=../written.txt", "log -p --output written.txt", "diff --outp=written.txt",  # write a file
+    "grep --open-files-in-pager=touch -e add", "grep --open=touch -e add", "grep -iOtouch -e add",  # run a program
+    "diff --no-index .env .env.example", "grep --no-ind -e SECRET", "grep --untracked -e SECRET",  # read ignored files
+    "grep -f .env", "grep --file=.env", "blame --contents .env app/mathx.py",
+    "blame --ignore-revs-file=.env app/mathx.py", "blame -S .env app/mathx.py",
+    "diff ../outside.txt .env.example", "log -- ../outside.txt",  # read outside the repository
+])
+def test_git_refuses_options_that_write_run_or_read_outside(repo, ui, args):
+    (repo.parent / "outside.txt").write_text("outside\n")
+    with pytest.raises(ToolError):
+        tools(repo, ui).git(args)
+
+
+def test_git_never_writes_a_file_or_runs_a_program(repo, ui):
+    t = tools(repo, ui)
+    for args in (f"diff --output={repo.parent / 'written.txt'}", f"grep --open-files-in-pager='touch {repo / 'ran'}' -e add"):
+        with pytest.raises(ToolError):
+            t.git(args)
+    assert not (repo.parent / "written.txt").exists() and not (repo / "ran").exists()
+
+
+def test_git_branch_and_tag_only_list(repo, ui):
+    t = tools(repo, ui)
+    t.git("branch made-by-agent")
+    t.git("tag v9")
+    branches, tags = t.git("branch -a"), t.git("tag")
+    assert "main" in branches and "made-by-agent" not in branches and "v9" not in tags
+    assert t.git("branch --show-current").strip().endswith("main")
+
+
+@pytest.mark.parametrize("args", [
+    "log --oneline -n 1", "diff --stat", "grep -n add", "blame -L 1,2 app/mathx.py", "show HEAD:app/mathx.py",
+    "log -GTODO --oneline", "diff --output-indicator-new=+ HEAD", "log -- app/mathx.py", "tag -n",
+])
+def test_git_still_reads(repo, ui, args):
+    assert tools(repo, ui).git(args).startswith("exit code 0")
+
+
 def test_edit_file_shows_diff_and_applies_on_yes(repo, ui):
     t = tools(repo, ui, mode="ask", answers=["y"], interactive=True)
     out = t.edit_file("app/mathx.py", "return a - b", "return a + b")
@@ -123,11 +166,23 @@ def test_dangerous_command_needs_a_person_even_with_yes(repo, ui):
     assert (repo / "app").exists()
 
 
-def test_detects_python_tests_and_runs_them(repo, ui):
+def test_detects_python_tests_and_runs_them(repo, ui, monkeypatch):
+    # Find the Python running this suite (it has pytest) first, as an active virtualenv would.
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}")
     t = tools(repo, ui)
-    assert t.detect_test_command() == "python -m pytest -q"
+    assert t.detect_test_command() in ("python -m pytest -q", "python3 -m pytest -q")
     out = t.run_tests()
     assert "exit code 1" in out and "assert -1 == 5" in out
+
+
+@pytest.mark.parametrize("on_path, expected", [
+    ({"python", "python3"}, "python -m pytest -q"),
+    ({"python3"}, "python3 -m pytest -q"),  # macOS, Debian and Ubuntu
+    (set(), "python -m pytest -q"),
+])
+def test_python_test_command_uses_the_python_on_path(repo, ui, monkeypatch, on_path, expected):
+    monkeypatch.setattr("devpilot.tools.repo.shutil.which", lambda name: f"/usr/bin/{name}" if name in on_path else None)
+    assert tools(repo, ui).detect_test_command() == expected
 
 
 def test_detect_test_command_node(tmp_path, ui):

@@ -145,11 +145,14 @@ class Config:
     auth: str = "bearer"
     key_env: str | None = None
     extra_secret_env: list[str] = field(default_factory=list)
+    env_secrets: list[str] = field(default_factory=list)  # every key that is set, not only the ones in use
 
     def secrets(self) -> list[str]:
+        """Values to mask, longest first so a key inside another one can't leave part of it behind."""
         i = self.integrations
         vals = [self.api_key, i.vercel_token, i.supabase_token, i.github_token, i.netlify_token, i.sentry_token]
-        return [v for v in vals if v and len(v) >= 8]
+        found = {v for v in [*vals, *self.env_secrets] if v and len(v) >= 8}
+        return sorted(found, key=lambda v: (-len(v), v))
 
     @property
     def secret_env_vars(self) -> list[str]:
@@ -349,4 +352,5 @@ def load_config(
         auth=preset.auth,
         key_env=preset.key_env,
         extra_secret_env=extra,
+        env_secrets=[v for v in (_env(env, name) for name in [*SECRET_ENV_VARS, *extra]) if v],
     )

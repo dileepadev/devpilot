@@ -29,23 +29,41 @@ IGNORED_DIRS = {
 }
 
 SECRET_FILE_PATTERNS = [
-    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore",
+    ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore",
     "credentials.json", "service-account*.json", ".npmrc", ".pypirc", ".netrc",
+    ".git-credentials",
 ]
 SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template"}
 
 GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "branch", "ls-files", "rev-parse", "shortlog",
                  "describe", "remote", "tag", "grep"}
+# Options that make a read-only git command write a file (--output), run a program
+# (--open-files-in-pager), or read files outside the repository or that git ignores, such as .env.
+# Git accepts any unique prefix of a long option, so prefixes are refused too.
+GIT_UNSAFE_OPTIONS = ("--output", "--open-files-in-pager", "--no-index", "--untracked", "--no-exclude-standard",
+                      "--contents", "--ignore-revs-file")
+# Short forms: grep -O runs a program, grep -f and blame -S read a file.
+GIT_UNSAFE_SHORT = {"grep": "Of", "blame": "S"}
+GIT_SHORT_WITH_VALUE = "eABCmL"  # the rest of the argument is the option's value
 
 MAX_READ_LINES = 400
 MAX_FILE_BYTES = 2_000_000
 
 
 def is_secret_file(path: Path) -> bool:
-    name = path.name
+    name = path.name.lower()  # macOS and Windows open .ENV as .env
     if name in SECRET_FILE_ALLOW:
         return False
-    return any(fnmatch.fnmatch(name, pat) for pat in SECRET_FILE_PATTERNS)
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_FILE_PATTERNS)
+
+
+def python_command() -> str:
+    """The command that runs Python for a project's tests.
+
+    `python` when it is on the PATH (an active virtualenv, Windows), otherwise
+    `python3`: macOS, Debian and Ubuntu ship only `python3`.
+    """
+    return "python" if shutil.which("python") or not shutil.which("python3") else "python3"
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -163,7 +181,7 @@ class RepoTools:
 
     def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
         p = self.resolve(path)
-        if is_secret_file(p):
+        if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not read it.")
         if not p.is_file():
             raise ToolError(f"{path} is not a file")
@@ -183,16 +201,18 @@ class RepoTools:
     def search_code(self, pattern: str, path: str = ".", glob: str | None = None, max_results: int = 60,
                     ignore_case: bool = False) -> str:
         base = self.resolve(path)
+        if is_secret_file(Path(path)) or is_secret_file(base):
+            raise ToolError(f"{path} looks like a secrets file, so devpilot does not search it.")
         max_results = max(1, min(int(max_results), 300))
         if shutil.which("rg"):
             args = ["rg", "--line-number", "--no-heading", "--color=never", "--max-columns=300",
                     "--max-count=20"]
             if ignore_case:
                 args.append("-i")
-            for pat in SECRET_FILE_PATTERNS:
-                args += ["--glob", f"!{pat}"]
             if glob:
                 args += ["--glob", glob]
+            for pat in SECRET_FILE_PATTERNS:  # after the caller's glob: ripgrep follows the last one that matches
+                args += ["--iglob", f"!{pat}"]
             args += ["-e", pattern, "--", self.rel(base)]
             proc = subprocess.run(args, cwd=self.root, capture_output=True, text=True, encoding="utf-8",
                                   errors="replace")
@@ -205,11 +225,13 @@ class RepoTools:
             except re.error as e:
                 raise ToolError(f"invalid regex: {e}") from e
             hits = []
-            for dirpath, dirnames, filenames in os.walk(base):
+            walk = [(str(base.parent), [], [base.name])] if base.is_file() else os.walk(base)
+            for dirpath, dirnames, filenames in walk:
                 dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
                 for f in sorted(filenames):
                     fp = Path(dirpath) / f
-                    if is_secret_file(fp) or (glob and not fnmatch.fnmatch(f, glob)):
+                    # Like ripgrep, don't follow links: they can lead to a secret file or out of the repository.
+                    if fp.is_symlink() or is_secret_file(fp) or (glob and not fnmatch.fnmatch(f, glob)):
                         continue
                     try:
                         text = fp.read_text(encoding="utf-8")
@@ -236,7 +258,43 @@ class RepoTools:
             raise ToolError("only 'git remote -v', 'show' and 'get-url' are allowed")
         if parts[0] in {"branch", "tag"} and any(a.startswith("-d") or a.startswith("-D") or a in {"-m", "-M", "--delete"} for a in parts[1:]):
             raise ToolError(f"changing {parts[0]}es is not allowed here")
+        self._check_git_args(parts[0], parts[1:])
+        if parts[0] in {"branch", "tag"} and parts[1:] != ["--show-current"]:
+            parts.insert(1, "--list")  # names are patterns to list, never a new branch or tag
         return self._run(["git", "--no-pager", *parts], timeout=60)
+
+    def _check_git_args(self, sub: str, args: list[str]) -> None:
+        """Refuse git options that write, run a program or read outside the repository, and such paths."""
+        paths_only = False
+        for arg in args:
+            if paths_only or arg == "--" or not arg.startswith("-"):
+                paths_only = paths_only or arg == "--"
+                if arg != "--":
+                    self._check_git_path(arg)
+                continue
+            name, _, value = arg.partition("=")
+            if name.startswith("--"):
+                if any(opt.startswith(name) for opt in GIT_UNSAFE_OPTIONS):
+                    raise ToolError(f"git {sub} {name} is not allowed here: it can write files, run programs or read "
+                                    "outside the repository. Use read_file or search_code, or run_command (it asks the user first).")
+                if value:
+                    self._check_git_path(value)
+                continue
+            for ch in arg[1:]:
+                if ch in GIT_UNSAFE_SHORT.get(sub, ""):
+                    raise ToolError(f"git {sub} -{ch} is not allowed here: it runs a program or reads a file.")
+                if ch in GIT_SHORT_WITH_VALUE:
+                    break
+
+    def _check_git_path(self, value: str) -> None:
+        """Refuse an existing path that is outside the repository or a secret file: git would read it."""
+        if not os.path.lexists(self.root / value):
+            return  # a revision, a pattern or a missing file
+        p = (self.root / value).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise ToolError(f"'{value}' is outside the repository; only files under {self.root} are allowed.")
+        if is_secret_file(p):
+            raise ToolError(f"{value} looks like a secrets file, so devpilot does not read it.")
 
     def project_info(self) -> str:
         """Detect languages, package managers, scripts and test commands."""
@@ -287,7 +345,7 @@ class RepoTools:
                 return f"{runner} test" if runner != "npm" else "npm test --silent"
         if (r / "pyproject.toml").exists() or (r / "pytest.ini").exists() or (r / "tests").is_dir() \
                 or (r / "setup.cfg").exists():
-            return "python -m pytest -q"
+            return f"{python_command()} -m pytest -q"
         if (r / "go.mod").exists():
             return "go test ./..."
         if (r / "Cargo.toml").exists():
@@ -311,7 +369,7 @@ class RepoTools:
 
     def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
         p = self.resolve(path)
-        if is_secret_file(p):
+        if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not edit it.")
         if not p.is_file():
             raise ToolError(f"{path} does not exist. Use write_file to create a new file.")
@@ -333,7 +391,7 @@ class RepoTools:
 
     def write_file(self, path: str, content: str) -> str:
         p = self.resolve(path)
-        if is_secret_file(p):
+        if is_secret_file(Path(path)) or is_secret_file(p):
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not write it.")
         before, newline = _read_text(p) if p.is_file() else ("", "\n")
         rel = self.rel(p)

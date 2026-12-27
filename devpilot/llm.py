@@ -102,7 +102,11 @@ def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: 
             raise_for_status(resp)
         except HttpError as e:
             raise LLMError(f"The model provider returned an error. {e}") from e
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise LLMError(f"{client.base_url} did not answer with JSON, so it may not be a model API: "
+                           f"{resp.text.strip()[:200]}") from e
 
 
 # Statuses after which a provider is retried once without streaming, in case
@@ -138,6 +142,15 @@ def _stream_with_retries(client: Any, url: str, headers: dict[str, str],
             except HttpError as e:
                 raise LLMError(f"The model provider returned an error. {e}") from e
         return resp
+
+
+def _read_stream(resp: StreamResponse, on_text: TextCallback,
+                 assemble: Callable[[Iterator[dict[str, Any]], TextCallback], AssistantMessage]) -> AssistantMessage:
+    """Build a reply from a stream. Not retried when it breaks: part of the answer may be on screen already."""
+    try:
+        return assemble(sse_events(resp.lines), on_text)
+    except HttpError as e:
+        raise LLMError(f"The answer stopped part way. {e}") from e
 
 
 def sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
@@ -234,7 +247,7 @@ class OpenAICompatibleClient:
         http: HttpClient | None = None,
         auth: str = "bearer",
         on_text: TextCallback | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = 0.2,
         timeout: float = 120.0,
         max_retries: int = 3,
         sleep=time.sleep,
@@ -259,8 +272,20 @@ class OpenAICompatibleClient:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AssistantMessage:
-        payload: dict[str, Any] = {"model": self.model, "messages": _openai_messages(messages),
-                                   "temperature": self.temperature}
+        try:
+            return self._chat(messages, tools)
+        except LLMError as e:
+            # Reasoning models, such as OpenAI's, accept only their own temperature. Leave it out from now on.
+            if self.temperature is None or "HTTP 400" not in str(e) or "temperature" not in str(e).lower():
+                raise
+        self.temperature = None
+        self.stream = self.on_text is not None  # the 400 looked like a provider that doesn't stream
+        return self._chat(messages, tools)
+
+    def _chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> AssistantMessage:
+        payload: dict[str, Any] = {"model": self.model, "messages": _openai_messages(messages)}
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -268,7 +293,7 @@ class OpenAICompatibleClient:
         if self.stream and self.on_text:
             resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
             if resp is not None:
-                return assemble_openai_stream(sse_events(resp.lines), self.on_text)
+                return _read_stream(resp, self.on_text, assemble_openai_stream)
             self.stream = False  # this provider doesn't stream; stop trying
         return parse_completion(_post_with_retries(self, url, self._headers(), payload))
 
@@ -276,7 +301,7 @@ class OpenAICompatibleClient:
         try:
             return _model_ids(self.http.get_json(f"{self.base_url}/models", headers=self._headers(),
                                                  timeout=self.timeout))
-        except HttpError as e:
+        except (HttpError, ValueError) as e:
             raise LLMError(f"Could not list models at {self.base_url}. {e}") from e
 
 
@@ -313,6 +338,8 @@ class AnthropicClient:
     Sends no sampling parameters: current Claude models choose their own and
     reject ``temperature``. Thinking blocks come back in ``raw_blocks`` and are
     sent back unchanged on the next turn, as the API requires during tool use.
+    For the same reason the tools stay in every request of a conversation that
+    used them: removing them makes the earlier thinking invalid.
     """
 
     def __init__(
@@ -335,6 +362,7 @@ class AnthropicClient:
         self.on_text = on_text
         self.stream = on_text is not None
         self.max_tokens = max_tokens
+        self._tools: list[dict[str, Any]] = []  # the tools of the last request that had any
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
@@ -351,12 +379,15 @@ class AnthropicClient:
         if system:
             payload["system"] = system
         if tools:
-            payload["tools"] = to_anthropic_tools(tools)
+            self._tools = payload["tools"] = to_anthropic_tools(tools)
+        elif self._tools and any(b.get("type") == "tool_use" for m in converted for b in m["content"]):
+            payload["tools"] = self._tools
+            payload["tool_choice"] = {"type": "none"}  # no more tool calls, as the caller asked
         url = f"{self.base_url}/messages"
         if self.stream and self.on_text:
             resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
             if resp is not None:
-                return assemble_anthropic_stream(sse_events(resp.lines), self.on_text)
+                return _read_stream(resp, self.on_text, assemble_anthropic_stream)
             self.stream = False
         return parse_anthropic(_post_with_retries(self, url, self._headers(), payload))
 
@@ -364,7 +395,7 @@ class AnthropicClient:
         try:
             return _model_ids(self.http.get_json(f"{self.base_url}/models", params={"limit": 1000},
                                                  headers=self._headers(), timeout=self.timeout))
-        except HttpError as e:
+        except (HttpError, ValueError) as e:
             raise LLMError(f"Could not list models at {self.base_url}. {e}") from e
 
 
