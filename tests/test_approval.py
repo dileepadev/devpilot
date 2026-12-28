@@ -19,6 +19,8 @@ from devpilot.approval import is_dangerous
     "gh api -X POST repos/o/r/issues",
     "npm publish", "pnpm publish", "yarn npm publish", "cargo publish", "poetry publish", "uv publish",
     "twine upload dist/*", "psql -c 'DROP TABLE users'",
+    "cat .env", "cat config/.env.local", "source .envrc", "cat .env*", "docker run --env-file=.env app",
+    "cp .env.example .env", "cat ~/.ssh/id_rsa", "openssl rsa -in server.pem", "cat ~/.npmrc", "cat .git-credentials",
 ])
 def test_dangerous_commands_are_caught(command):
     assert is_dangerous(command)
@@ -30,6 +32,8 @@ def test_dangerous_commands_are_caught(command):
     "git checkout --track origin/x", "git clean -n", "git branch -a",
     "vercel build", "vercel ls", "netlify status", "cat vercel.json | grep deploy",
     "gh pr view 42", "gh pr checks 42", "gh run view 123 --log-failed", "uv run pytest",
+    "grep -rn process.env src", "cat .env.example", "grep import.meta.env src/app.ts", "python -m venv .venv",
+    "cat docs/.environment", "jq .key data.json",
 ])
 def test_routine_commands_are_not_flagged(command):
     assert not is_dangerous(command)

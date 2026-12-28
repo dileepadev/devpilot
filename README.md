@@ -14,11 +14,11 @@ It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI,
 What it never does without asking you first:
 
 - edit or create a file, run your tests or run any other command
-- run a destructive command (`rm -rf`, `git push`, `sudo`, deploys and similar), even with `--yes`
+- run a command on its dangerous list (`rm -rf`, `git push`, `sudo`, deploys, reading `.env` and similar), even with `--yes`
 - post anything to GitHub, even with `--yes`
 - change a deployment: every deploy tool only reads, so it never redeploys, rolls back or changes settings
 
-It never reads `.env` files or keys, and it masks secrets before anything reaches the model.
+Its tools never read `.env` files or keys, in your files or in git history, and it masks the secrets it recognizes before anything reaches the model.
 
 ## Install
 
@@ -151,9 +151,9 @@ All deploy tools are read-only. devpilot never redeploys, rolls back or changes 
 - **Approval modes.** By default devpilot asks before each risky action. `--yes` approves routine ones, and in read-only modes every risky action is refused. When nobody is at the terminal (a script or CI), anything that needs a person is refused instead of waiting.
 - **Read-only modes.** `ask`, `explain`, `plan`, `review`, `pr`, `deploy` and `commit` get no edit or shell tools at all.
 - **Approval before anything changes.** `edit_file`, `write_file`, `run_tests` and `run_command` show a preview (a coloured diff for edits) and wait for `y`, `n` or `a` (always for this tool). If you say no, you can tell the agent what to do instead.
-- **`--yes` has limits.** It approves routine edits and commands, but destructive commands (`rm -rf`, `git push`, `git reset --hard`, `sudo`, `curl | sh`, deploys, `drop table` and similar) still ask a person, and are refused when nobody is at the terminal.
+- **`--yes` has limits.** It approves routine edits and commands, but dangerous commands (`rm -rf`, `git push`, `git reset --hard`, `sudo`, `curl | sh`, deploys, `drop table`, commands that name `.env` or a private key, and similar) still ask a person, and are refused when nobody is at the terminal. The list catches mistakes; it can't stop a model that hides what a command does, so use `--yes` only with repositories you trust.
 - **Sandboxed paths.** Every path must stay inside the repository.
-- **Secrets stay out.** `.env*` files (except `.env.example`), keys and certificates are never read, searched or edited. API keys are removed from the environment of commands the agent runs, and secret-looking strings (tokens, JWTs, `password=` lines and your configured keys) are masked before tool output reaches the model.
+- **Secrets stay out.** `.env*` files (except `.env.example`), keys and certificates are never read, searched or edited by devpilot's tools, and the `git` tool doesn't show them from an old commit either. A command you approve runs as you, so it can read them. API keys are removed from the environment of commands the agent runs, and secret-looking strings (tokens, JWTs, `password=` lines and your configured keys) are masked before tool output reaches the model.
 - **Posting to GitHub needs you.** `devpilot pr --post` shows the review and posts it only after you type `y`, even with `--yes`. The model has no tool that posts.
 - **Git is read-only** through the `git` tool. Anything else goes through `run_command` and its approval.
 
