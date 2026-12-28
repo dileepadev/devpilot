@@ -9,7 +9,7 @@ A software engineering agent for your terminal. One CLI that:
 - **diagnoses deployments**: reads failing Vercel and Netlify deploys, Supabase health and logs, failing GitHub Actions runs and Sentry errors, then maps each error back to the code that caused it, once or in watch mode
 - **writes commit messages** for your staged changes
 
-It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI, Anthropic, GitHub Models, Groq, Mistral and more, Azure OpenAI, local Ollama, LM Studio or vLLM, or any OpenAI-compatible endpoint. It needs only Python 3.10 or newer, with no other dependencies.
+It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI, Anthropic, Groq, Mistral and more, Azure OpenAI, local Ollama, LM Studio or vLLM, or any OpenAI-compatible endpoint. It needs only Python 3.10 or newer, with no other dependencies.
 
 What it never does without asking you first:
 
@@ -45,30 +45,31 @@ devpilot models                  # the models the chosen provider offers
 
 | Provider | Key | Default model |
 | --- | --- | --- |
-| Gemini (free tier) | `GEMINI_API_KEY` | `gemini-2.5-flash` |
+| Gemini (free tier) | `GEMINI_API_KEY` | `gemini-3.8-flash` |
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` |
-| OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` |
-| Anthropic (native Messages API) | `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
-| GitHub Models | `GITHUB_TOKEN` and `--provider github` | `openai/gpt-4.1-mini` |
-| Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-6-luna` |
+| Anthropic (native Messages API) | `ANTHROPIC_API_KEY` | `claude-opus-5-6` |
+| Groq | `GROQ_API_KEY` | `openai/gpt-oss-120b` |
 | Mistral | `MISTRAL_API_KEY` | `mistral-large-latest` |
-| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-chat` |
-| Together AI | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
-| Fireworks AI | `FIREWORKS_API_KEY` | `accounts/fireworks/models/llama-v3p3-70b-instruct` |
-| xAI | `XAI_API_KEY` | `grok-4` |
-| Cerebras | `CEREBRAS_API_KEY` | `llama-3.3-70b` |
+| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-flash` |
+| Together AI | `TOGETHER_API_KEY` | `zai-org/GLM-5.3-Flash` |
+| Fireworks AI | `FIREWORKS_API_KEY` | `accounts/fireworks/models/glm-5p3-flash` |
+| xAI | `XAI_API_KEY` | `grok-4.7` |
+| Cerebras | `CEREBRAS_API_KEY` | `gpt-oss-120b` |
 | Hugging Face | `HF_TOKEN` and `--provider huggingface` | `openai/gpt-oss-120b` |
 | Azure OpenAI | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` and `--provider azure` | your deployment, in `AZURE_OPENAI_DEPLOYMENT` |
 | Ollama (local) | nothing, just run Ollama | `qwen2.5-coder:7b` |
 | LM Studio, vLLM, llama.cpp (local) | `--provider lmstudio`, `vllm` or `llamacpp` | pick with `--model` |
 | Anything else | `DEVPILOT_BASE_URL` and `DEVPILOT_API_KEY` | set `DEVPILOT_MODEL` |
 
-Default models change often; `devpilot models` shows what your key can use today. Pick a model that supports tool calling.
+Providers retire models often. These defaults were checked against each provider's documentation or model list in December 2026; `devpilot models` shows what your key can use today. Pick a model that supports tool calling.
+
+**Local models need a big enough context.** On a computer with little graphics memory, Ollama gives a model only 4,096 tokens by default, which one large file can fill. Start it with more, for example `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`, or set the same variable for the Ollama service.
 
 ### Pick a provider and model
 
-- **One run:** `--model groq:llama-3.3-70b-versatile` names the provider and the model together. `--provider` and `--model` also work on their own.
-- **Every run:** set `DEVPILOT_MODEL=anthropic:claude-opus-5-5`, or `DEVPILOT_PROVIDER` and `DEVPILOT_MODEL`.
+- **One run:** `--model groq:openai/gpt-oss-120b` names the provider and the model together. `--provider` and `--model` also work on their own.
+- **Every run:** set `DEVPILOT_MODEL=anthropic:claude-opus-5-6`, or `DEVPILOT_PROVIDER` and `DEVPILOT_MODEL`.
 - **Any other endpoint:** set `DEVPILOT_BASE_URL` (and `DEVPILOT_API_KEY` if it needs one). It speaks the OpenAI chat-completions protocol by default; set `DEVPILOT_API=anthropic` for an endpoint that speaks Anthropic's Messages API, and `DEVPILOT_AUTH=api-key` for one that wants an `api-key` header.
 - `DEVPILOT_API_KEY` overrides the provider's own key variable when both are set.
 

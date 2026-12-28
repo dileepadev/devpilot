@@ -39,7 +39,7 @@ EPILOG = """examples:
   devpilot commit --apply           # write a commit message for staged changes
   devpilot chat                     # interactive session with every tool
   devpilot providers                # every model provider and whether its key is set
-  devpilot ask --model anthropic:claude-opus-5-5 "how does auth work?"
+  devpilot ask --model anthropic:claude-opus-5-6 "how does auth work?"
 """
 
 
@@ -47,7 +47,7 @@ def _common(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("model and run options")
     g.add_argument("-C", "--repo", default=".", help="repository to work in (default: current directory)")
     g.add_argument("--provider", help="any provider from 'devpilot providers', or custom")
-    g.add_argument("--model", help="model name, or provider:model such as groq:llama-3.3-70b-versatile")
+    g.add_argument("--model", help="model name, or provider:model such as groq:openai/gpt-oss-120b")
     g.add_argument("--base-url", help="any OpenAI-compatible (or, with DEVPILOT_API=anthropic, Anthropic) endpoint")
     g.add_argument("--max-steps", type=int, help="most tool-using turns per request (default 25)")
     g.add_argument("-y", "--yes", action="store_true",

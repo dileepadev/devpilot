@@ -44,7 +44,7 @@ assignees: "dileepadev"
 - 🧩 Component: [LLM client / agent loop / repo tools / approval gate / deploy tools / CLI]
 - 🧭 Command: [ask / explain / plan / fix / review / deploy / commit / chat / doctor]
 - 📦 Version: [e.g. 0.1.0 or commit SHA]
-- 🤖 Provider and model: [e.g. gemini / gemini-2.5-flash]
+- 🤖 Provider and model: [e.g. gemini / gemini-3.8-flash]
 - 🐍 Python / OS: [e.g. 3.12, Ubuntu 24.04]
 - 🩺 `devpilot doctor` output: [paste it; it shows no secrets]
 -->
