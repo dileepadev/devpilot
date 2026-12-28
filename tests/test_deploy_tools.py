@@ -23,7 +23,7 @@ def qs(req):
 
 # ---------------------------------------------------------------- Vercel
 def test_vercel_list_deployments_formats_and_scopes_team():
-    t = FakeTransport({"/v6/deployments": {"deployments": [{
+    t = FakeTransport({"/v7/deployments": {"deployments": [{
         "uid": "dpl_1", "state": "ERROR", "target": "production", "created": 1765600000000, "name": "web",
         "url": "web-abc.vercel.app", "meta": {"githubCommitSha": "abcdef123", "githubCommitMessage": "Add chat",
                                               "githubCommitRef": "main"}}]}})
@@ -61,7 +61,7 @@ def test_vercel_runtime_logs_filters_errors():
 
 
 def test_vercel_auth_error_gives_hint():
-    t = FakeTransport({"/v6/deployments": Response(403, {}, '{"error":{"message":"Not authorized"}}')})
+    t = FakeTransport({"/v7/deployments": Response(403, {}, '{"error":{"message":"Not authorized"}}')})
     with pytest.raises(ToolError, match="VERCEL_TOKEN"):
         VercelTools(INTEG, HttpClient(t)).list_deployments()
 
@@ -71,7 +71,7 @@ NOW = datetime(2026, 12, 13, 8, 0, tzinfo=timezone.utc)
 
 
 def test_supabase_logs_query_and_window():
-    t = FakeTransport({"logs.all": {"result": [
+    t = FakeTransport({"/analytics/endpoints/logs?": {"result": [
         {"timestamp": 1765612800000000, "event_message": "ERROR: permission denied for table profiles"}]}})
     out = SupabaseTools(INTEG, HttpClient(t), now=lambda: NOW).logs("postgres_logs", minutes=30)
     assert "permission denied" in out and "2025-12-13 08:00:00 UTC" in out
@@ -81,16 +81,24 @@ def test_supabase_logs_query_and_window():
     assert "/v1/projects/abcd1234/" in t.requests[0].url
 
 
-def test_supabase_falls_back_to_legacy_engine():
-    def respond(req):
-        sql = qs(req)["sql"]
-        if "from logs" in sql:
-            return {"result": [], "error": {"message": "Table logs not found"}}
-        return {"result": [{"timestamp": "2026-12-13T07:59:00Z", "event_message": "FATAL: too many connections"}]}
-    t = FakeTransport({"logs.all": respond})
-    out = SupabaseTools(INTEG, HttpClient(t), now=lambda: NOW).logs("postgres_logs")
-    assert "too many connections" in out
-    assert "from postgres_logs" in qs(t.requests[1])["sql"]
+def test_supabase_log_query_error_is_reported_after_one_request():
+    t = FakeTransport({"/analytics/endpoints/logs?": {"result": [], "error": {"message": "Unknown column nope"}}})
+    with pytest.raises(ToolError, match="Unknown column nope"):
+        SupabaseTools(INTEG, HttpClient(t), now=lambda: NOW).logs("postgres_logs")
+    assert len(t.requests) == 1  # one ClickHouse engine now: there is no older dialect to try
+
+
+def test_supabase_finds_postgres_errors_by_severity():
+    """Postgres logs "relation x does not exist" without the word error."""
+    assert "log_attributes['parsed.error_severity'] in ('ERROR'" in SupabaseTools.build_sql("postgres_logs", True, None, 10)
+    assert "parsed.error_severity" not in SupabaseTools.build_sql("postgres_logs", False, None, 10)
+    assert "parsed.error_severity" not in SupabaseTools.build_sql("auth_logs", True, None, 10)
+
+
+@pytest.mark.parametrize("wrap", [lambda p: {"projects": p, "pagination": {}}, lambda p: p])
+def test_vercel_lists_projects_in_both_documented_shapes(wrap):
+    t = FakeTransport({"/v10/projects": wrap([{"name": "shop", "id": "prj_1", "framework": "nextjs"}])})
+    assert "shop (id prj_1, framework nextjs)" in VercelTools(INTEG, HttpClient(t)).list_projects()
 
 
 def test_supabase_sql_builder_escapes_and_validates():
@@ -113,7 +121,7 @@ def test_supabase_health():
         "/v1/projects/abcd1234": {"name": "shop", "status": "ACTIVE_HEALTHY", "region": "ap-south-1"},
     })
     out = SupabaseTools(INTEG, HttpClient(t)).health()
-    assert "shop" in out and "db: ACTIVE_HEALTHY healthy" in out and "auth: UNHEALTHY (timeout)" in out
+    assert "shop" in out and "db: ACTIVE_HEALTHY" in out and "auth: UNHEALTHY (timeout)" in out
     assert qs(t.requests[0]) and t.requests[0].url.count("services=") == 6
 
 

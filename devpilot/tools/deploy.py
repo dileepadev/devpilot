@@ -64,9 +64,9 @@ class VercelTools:
             raise ToolError(f"Vercel API error {e.status}: {e}{hint}") from e
 
     def list_projects(self, limit: int = 20) -> str:
-        data = self._get("/v9/projects", {"limit": min(int(limit), 100)})
-        rows = [f"- {p.get('name')} (id {p.get('id')}, framework {p.get('framework') or 'n/a'})"
-                for p in data.get("projects", [])]
+        data = self._get("/v10/projects", {"limit": min(int(limit), 100)})
+        projects = data if isinstance(data, list) else data.get("projects", [])  # the API documents both shapes
+        rows = [f"- {p.get('name')} (id {p.get('id')}, framework {p.get('framework') or 'n/a'})" for p in projects]
         return "\n".join(rows) or "No projects found."
 
     def list_deployments(self, project: str | None = None, state: str | None = None, target: str | None = None,
@@ -79,7 +79,7 @@ class VercelTools:
             params["state"] = state.upper()
         if target:
             params["target"] = target
-        data = self._get("/v6/deployments", params)
+        data = self._get("/v7/deployments", params)
         rows = []
         for d in data.get("deployments", []):
             meta = d.get("meta") or {}
@@ -202,7 +202,7 @@ class SupabaseTools:
         for svc in data or []:
             info = svc.get("info") or {}
             extra = f" ({_short(svc.get('error'), 200)})" if svc.get("error") else ""
-            rows.append(f"- {svc.get('name')}: {svc.get('status')}{' healthy' if svc.get('healthy') else ''}"
+            rows.append(f"- {svc.get('name')}: {svc.get('status')}"
                         f"{' ' + str(info.get('version')) if info.get('version') else ''}{extra}")
         project = self._get(f"/v1/projects/{self.ref}")
         head = f"Project {project.get('name')} ({self.ref}) status: {project.get('status')}, region {project.get('region')}"
@@ -211,7 +211,7 @@ class SupabaseTools:
     def _query(self, sql: str, minutes: int) -> list[dict]:
         end = self._now()
         start = end - timedelta(minutes=max(1, min(int(minutes), 1440)))
-        data = self._get(f"/v1/projects/{self.ref}/analytics/endpoints/logs.all", {
+        data = self._get(f"/v1/projects/{self.ref}/analytics/endpoints/logs", {
             "sql": sql, "iso_timestamp_start": start.isoformat().replace("+00:00", "Z"),
             "iso_timestamp_end": end.isoformat().replace("+00:00", "Z"),
         })
@@ -221,26 +221,21 @@ class SupabaseTools:
         return (data or {}).get("result") or []
 
     @staticmethod
-    def build_sql(source: str, errors_only: bool, search: str | None, limit: int, legacy: bool = False) -> str:
+    def build_sql(source: str, errors_only: bool, search: str | None, limit: int) -> str:
         if source not in SUPABASE_SOURCES:
             raise ToolError(f"unknown source '{source}'. Use one of: {', '.join(SUPABASE_SOURCES)}")
         limit = max(1, min(int(limit), 200))
         conds: list[str] = []
         esc = (search or "").replace("\\", "\\\\").replace("'", "\\'")
-        if legacy:  # older projects (BigQuery engine): one table per source
-            if errors_only:
-                conds.append("regexp_contains(event_message, '(?i)error|fatal|panic|exception|failed|denied')")
-            if esc:
-                pat = re.escape(search or "").replace("\\", "\\\\").replace("'", "\\'")
-                conds.append(f"regexp_contains(event_message, '(?i){pat}')")
-            where = f" where {' and '.join(conds)}" if conds else ""
-            return f"select id, timestamp, event_message from {source}{where} order by timestamp desc limit {limit}"
         conds.append(f"source = '{source}'")
         if errors_only:
             if source in ("edge_logs", "function_edge_logs"):
                 conds.append("toInt32OrZero(log_attributes['response.status_code']) >= 400")
             else:
-                conds.append("match(event_message, '(?i)error|fatal|panic|exception|failed|denied')")
+                words = "match(event_message, '(?i)error|fatal|panic|exception|failed|denied')"
+                if source == "postgres_logs":  # "relation x does not exist" is an error only by its severity
+                    words = f"({words} or log_attributes['parsed.error_severity'] in ('ERROR', 'FATAL', 'PANIC'))"
+                conds.append(words)
         if esc:
             conds.append(f"positionCaseInsensitive(event_message, '{esc}') > 0")
         extra = ", log_attributes['response.status_code'] as status, log_attributes['request.path'] as path" \
@@ -250,13 +245,7 @@ class SupabaseTools:
 
     def logs(self, source: str = "postgres_logs", errors_only: bool = True, minutes: int = 60,
              search: str | None = None, limit: int = 50) -> str:
-        try:
-            rows = self._query(self.build_sql(source, errors_only, search, limit), minutes)
-        except ToolError as first:
-            try:  # projects still on the legacy log engine
-                rows = self._query(self.build_sql(source, errors_only, search, limit, legacy=True), minutes)
-            except ToolError:
-                raise first
+        rows = self._query(self.build_sql(source, errors_only, search, limit), minutes)
         if not rows:
             return f"No {'error ' if errors_only else ''}lines in {source} in the last {minutes} minutes."
         out = []
@@ -289,7 +278,7 @@ class SupabaseTools:
                                "minutes": {**I, "description": "Look-back window, max 1440"},
                                "search": {**S, "description": "Optional text to look for"}, "limit": I}),
                           self.logs, group="deploy"))
-        registry.add(Tool("supabase_logs_sql", "Run a custom read-only SQL query against Supabase logs (ClickHouse: table 'logs' with columns timestamp, source, event_message, log_attributes).",
+        registry.add(Tool("supabase_logs_sql", "Run a custom read-only SQL query against Supabase logs (ClickHouse: table 'logs' with columns id, timestamp, source, severity_text, event_message and the map log_attributes). Name the columns: select * and count(*) are refused.",
                           obj({"sql": S, "minutes": I}, ["sql"]), self.logs_sql, group="deploy"))
 
 
