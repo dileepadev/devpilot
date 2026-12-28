@@ -186,3 +186,79 @@ def test_every_key_that_is_set_is_masked(repo, ui):
     _, model = ask(repo, ui, ["ask", "x"], [call("read_file", path="app/log.txt"), say("ok")], env=env)
     seen = model.calls[1]["messages"][-1]["content"]
     assert not [k for k, v in env.items() if k != "DEVPILOT_PROVIDER" and v in seen]
+
+
+# ---------------------------------------------------------------- git history
+OLD = "correct horse battery"  # no known shape, so redaction alone would not mask it
+
+
+@pytest.fixture
+def history(repo, ui):
+    """A repository that committed secret files and removed them later. Returns its git tool and the .env's hash."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    (repo / ".env").write_text(f"PLAIN={OLD}\n")
+    (repo / "my server.pem").write_text(f"{OLD}\n")
+    (repo / "caf\u00e9.key").write_text(f"{OLD}\n")
+    (repo / "app" / "new.py").write_text("horses = 1\n")
+    git("add", "-f", ".")
+    git("commit", "-q", "-m", "with secrets")
+    git("tag", "leak")
+    blob = git("rev-parse", "leak:.env")
+    git("tag", "blobtag", blob)
+    git("rm", "-q", "--cached", ".env", "my server.pem", "caf\u00e9.key")
+    for name in (".env", "my server.pem", "caf\u00e9.key"):
+        (repo / name).unlink()
+    git("commit", "-q", "-m", "without secrets")
+    return RepoTools(repo, Approver("deny", ui, interactive=False)), blob
+
+
+@pytest.mark.parametrize("args", [
+    "show leak:.env", "show leak:./.env", "show 'leak:my server.pem'", "rev-parse leak:.env",
+    "diff leak:.env HEAD:app/new.py", "diff HEAD:app/new.py..leak:.env",
+    "show leak", "show HEAD", "show leak --color=always", "show leak --no-prefix --word-diff", "show leak -- .env",
+    "log -p", "log -p --graph --all", "log -p -z", "log -L1,1:.env leak", "diff leak HEAD", "diff leak~1 leak -U0",
+    "grep horse leak", "grep -h horse leak", "grep -c horse leak", "grep horse BLOB", "grep horse leak -- .env",
+    "blame leak -- .env", "blame leak .env",
+    "show BLOB", "show SHORT", "diff BLOB leak:app/new.py", "diff BLOB..leak:app/new.py", "show blobtag",
+    "tag --format=%(raw)",
+    "log -p --line-prefix=x", "diff --check leak~1 leak", "log -p --ext-diff", "grep --no-name-only -h horse leak",
+])
+def test_git_never_shows_a_committed_secret(history, args):
+    tools, blob = history
+    with pytest.raises(ToolError) as e:
+        tools.git(args.replace("BLOB", blob).replace("SHORT", blob[:8]))
+    assert "horse battery" not in str(e.value)
+
+
+def test_git_says_how_to_leave_secret_files_out(history):
+    tools, _ = history
+    with pytest.raises(ToolError, match="Leave them out: add") as e:
+        tools.git("show leak")
+    out = tools.git("show leak " + str(e.value).split("add ")[-1])
+    assert "horses = 1" in out and OLD not in out
+
+
+@pytest.mark.parametrize("args", [
+    "show leak~1", "show leak:app/new.py", "log --oneline --all", "log --stat", "log -n 1000", "diff --stat leak~1 leak",
+    "diff leak~1 leak -- app/new.py", "log -p -- app/new.py", "grep horse leak -- app", "grep horses", "show leak~1:.env.example",
+    "log --oneline -- .env", "blame app/new.py", "status",
+])
+def test_git_history_without_secrets_still_reads(history, args):
+    tools, _ = history
+    out = tools.git(args)
+    assert out.startswith("exit code 0") and OLD not in out
+
+
+def test_git_ignores_a_diff_program_from_the_config(history, repo):
+    tools, _ = history
+    subprocess.run(["git", "config", "diff.external", "cat"], cwd=repo, check=True)  # prints files without a header
+    with pytest.raises(ToolError, match="secrets"):
+        tools.git("diff leak~1 leak")
+
+
+def test_a_number_is_not_taken_for_a_hash(history, monkeypatch):
+    tools, _ = history
+    monkeypatch.setattr(tools, "_git_quiet", lambda *a: "blob")  # as in a big repository, where "1000" can match one
+    assert tools.git("log -n 1000 --oneline").startswith("exit code 0")

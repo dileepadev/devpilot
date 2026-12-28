@@ -38,6 +38,9 @@ DANGEROUS_PATTERNS = [
     rf"\b(npm|pnpm|yarn|cargo|poetry|uv)\b{_SAME_COMMAND}\spublish\b",
     r"\btwine\s+upload\b",
     r"\bdrop\s+(table|database|schema)\b",
+    # Reads or changes a secret file: cat .env, source config/.env.local, but not process.env or .env.example
+    r"(?<![\w.$-])\.env(?!\.(?:example|sample|template)\b)(?:rc\b|\.[\w-]+)?(?![\w-])",
+    r"\bid_(?:rsa|ed25519)\b|\.pem\b|(?<![\w-])\.(?:netrc|npmrc|pypirc|git-credentials)\b",
 ]
 
 
@@ -71,7 +74,7 @@ class Approver:
         if not dangerous and (self.mode == "auto" or tool in self.always):
             return True, ""
         if not self.interactive:
-            why = "it looks destructive" if dangerous else "nobody is at the terminal to approve it"
+            why = "it looks destructive or reads secrets" if dangerous else "nobody is at the terminal to approve it"
             return False, f"The action was refused because {why}. Rerun interactively to approve it."
 
         err = self.ui.err
