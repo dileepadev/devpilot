@@ -1,9 +1,9 @@
 """Model clients.
 
 :class:`OpenAICompatibleClient` speaks the OpenAI chat-completions protocol,
-which almost every provider offers: Gemini, OpenRouter, OpenAI, GitHub Models,
-Groq, Mistral, DeepSeek, Together, Fireworks, xAI, Cerebras, Hugging Face,
-Azure OpenAI, Ollama, LM Studio, vLLM, llama.cpp and more.
+which almost every provider offers: Gemini, OpenRouter, OpenAI, Groq, Mistral,
+DeepSeek, Together, Fireworks, xAI, Cerebras, Hugging Face, Azure OpenAI,
+Ollama, LM Studio, vLLM, llama.cpp and more.
 
 :class:`AnthropicClient` speaks Anthropic's Messages API. The agent keeps its
 conversation in the OpenAI message format, and this client converts it.
@@ -14,9 +14,11 @@ conversation in the OpenAI message format, and this client converts it.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Protocol
+from urllib.parse import urlsplit
 
 from devpilot.http import HttpClient, HttpError, Response, StreamResponse, raise_for_status
 
@@ -28,6 +30,8 @@ class ToolCall:
     id: str
     name: str
     arguments: str  # raw JSON text, as the model sent it
+    # Fields to send back unchanged with this call, such as Gemini's thought signature.
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def parsed_arguments(self) -> dict[str, Any]:
         if not self.arguments or not self.arguments.strip():
@@ -46,22 +50,30 @@ class AssistantMessage:
     # The provider's own content blocks, when a client needs them back unchanged
     # on the next request (Anthropic's thinking blocks). Never shown to anyone.
     raw_blocks: list[dict[str, Any]] | None = None
+    # The same for OpenAI-compatible providers: the model's reasoning, which some of them (DeepSeek)
+    # require back on every later request that has tools. Never shown to anyone.
+    reasoning: dict[str, Any] = field(default_factory=dict)
     # True when the text was already shown as it streamed in.
     streamed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        msg: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
+        msg: dict[str, Any] = {"role": "assistant", "content": self.content or "", **self.reasoning}
         if self.raw_blocks is not None:
             msg[RAW_BLOCKS_KEY] = self.raw_blocks
         if self.tool_calls:
             msg["tool_calls"] = [
-                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}}
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}, **c.extra}
                 for c in self.tool_calls
             ]
         return msg
 
 
 RAW_BLOCKS_KEY = "_anthropic_blocks"
+
+# Fields of a reply that the next request must repeat. Other unknown fields are dropped, because strict
+# providers reject them.
+REASONING_KEYS = ("reasoning_content", "reasoning_details")  # DeepSeek and others; OpenRouter
+CALL_EXTRA_KEY = "extra_content"  # Gemini puts a tool call's thought signature here
 
 
 class ChatModel(Protocol):
@@ -187,8 +199,9 @@ def sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
 def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallback) -> AssistantMessage:
     """Build one reply from chat-completion chunks, including tool calls split across chunks."""
     text: list[str] = []
-    calls: dict[Any, dict[str, str]] = {}
+    calls: dict[Any, dict[str, Any]] = {}
     usage: dict[str, int] = {}
+    reasoning: dict[str, Any] = {}
     for ev in events:
         if "__full__" in ev:
             return parse_completion(ev["__full__"])
@@ -199,6 +212,7 @@ def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallba
             usage = {k: v for k, v in ev["usage"].items() if isinstance(v, int)}
         for choice in ev.get("choices") or []:
             delta = choice.get("delta") or choice.get("message") or {}
+            _add_reasoning(reasoning, delta)
             piece = delta.get("content")
             if isinstance(piece, str) and piece:
                 text.append(piece)
@@ -207,7 +221,8 @@ def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallba
                 key: Any = tc.get("index")
                 if key is None:  # some servers send each call whole, with no index
                     key = tc.get("id") or len(calls)
-                slot = calls.setdefault(key, {"id": "", "name": "", "arguments": ""})
+                slot = calls.setdefault(key, {"id": "", "name": "", "arguments": "", "extra": {}})
+                slot["extra"].update(_call_extra(tc))
                 if tc.get("id"):
                     slot["id"] = tc["id"]
                 fn = tc.get("function") or {}
@@ -218,10 +233,34 @@ def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallba
                     slot["arguments"] = json.dumps(args)
                 elif isinstance(args, str):
                     slot["arguments"] += args
-    tool_calls = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"] or "{}")
+    tool_calls = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"] or "{}", extra=c["extra"])
                   for i, c in enumerate(calls.values()) if c["name"]]
     content = "".join(text)
-    return AssistantMessage(content=content or None, tool_calls=tool_calls, usage=usage, streamed=bool(content))
+    return AssistantMessage(content=content or None, tool_calls=tool_calls, usage=usage, streamed=bool(content),
+                            reasoning=reasoning)
+
+
+def _call_extra(raw: dict[str, Any]) -> dict[str, Any]:
+    return {CALL_EXTRA_KEY: raw[CALL_EXTRA_KEY]} if raw.get(CALL_EXTRA_KEY) else {}
+
+
+def _add_reasoning(reasoning: dict[str, Any], delta: dict[str, Any]) -> None:
+    """Add the reasoning in one streamed chunk: text grows, and list items with the same index are one item."""
+    for key in REASONING_KEYS:
+        new = delta.get(key)
+        if isinstance(new, str):
+            reasoning[key] = reasoning.get(key, "") + new
+        elif isinstance(new, list):
+            items = reasoning.setdefault(key, [])
+            for part in new:
+                last = items[-1] if items else None
+                if not isinstance(part, dict) or last is None or "index" not in part or last.get("index") != part["index"]:
+                    items.append(dict(part) if isinstance(part, dict) else part)
+                    continue
+                for k, v in part.items():
+                    grows = k in ("text", "summary", "data") and isinstance(v, str) and isinstance(last.get(k), str)
+                    if grows or v is not None:
+                        last[k] = last[k] + v if grows else v
 
 
 def _model_ids(data: Any) -> list[str]:
@@ -260,6 +299,7 @@ class OpenAICompatibleClient:
         self.on_text = on_text
         self.stream = on_text is not None
         self.temperature = temperature
+        self.reasoning_effort: str | None = None  # the model's own default
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
@@ -272,15 +312,25 @@ class OpenAICompatibleClient:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AssistantMessage:
-        try:
-            return self._chat(messages, tools)
-        except LLMError as e:
-            # Reasoning models, such as OpenAI's, accept only their own temperature. Leave it out from now on.
-            if self.temperature is None or "HTTP 400" not in str(e) or "temperature" not in str(e).lower():
-                raise
-        self.temperature = None
-        self.stream = self.on_text is not None  # the 400 looked like a provider that doesn't stream
-        return self._chat(messages, tools)
+        while True:
+            try:
+                return self._chat(messages, tools)
+            except LLMError as e:
+                if not self._adapt(str(e), bool(tools)):
+                    raise
+            self.stream = self.on_text is not None  # the 400 looked like a provider that doesn't stream
+
+    def _adapt(self, error: str, tools: bool) -> bool:
+        """Change a setting that the model has just rejected, from now on. False when there is nothing to change."""
+        if "HTTP 400" not in error:
+            return False
+        if self.temperature is not None and "temperature" in error.lower():
+            self.temperature = None  # reasoning models, such as OpenAI's, accept only their own
+            return True
+        if tools and self.reasoning_effort is None and re.search(r"reasoning[_. ]effort", error, re.IGNORECASE):
+            self.reasoning_effort = "none"  # OpenAI's newer models take tools here only without reasoning
+            return True
+        return False
 
     def _chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> AssistantMessage:
         payload: dict[str, Any] = {"model": self.model, "messages": _openai_messages(messages)}
@@ -289,6 +339,8 @@ class OpenAICompatibleClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+            if self.reasoning_effort:
+                payload["reasoning_effort"] = self.reasoning_effort
         url = f"{self.base_url}/chat/completions"
         if self.stream and self.on_text:
             resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
@@ -320,12 +372,14 @@ def parse_completion(data: Any) -> AssistantMessage:
         args = fn.get("arguments")
         if isinstance(args, dict):  # some local servers send an object, not a string
             args = json.dumps(args)
-        calls.append(ToolCall(id=raw.get("id") or f"call_{i}", name=fn.get("name", ""), arguments=args or "{}"))
+        calls.append(ToolCall(id=raw.get("id") or f"call_{i}", name=fn.get("name", ""), arguments=args or "{}",
+                              extra=_call_extra(raw)))
     content = message.get("content")
     if isinstance(content, list):  # content parts
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
     usage = {k: v for k, v in (data.get("usage") or {}).items() if isinstance(v, int)}
-    return AssistantMessage(content=content, tool_calls=calls, usage=usage)
+    reasoning = {k: message[k] for k in REASONING_KEYS if message.get(k) is not None}
+    return AssistantMessage(content=content, tool_calls=calls, usage=usage, reasoning=reasoning)
 
 
 # --------------------------------------------------------------- Anthropic
@@ -533,6 +587,9 @@ def assemble_anthropic_stream(events: Iterator[dict[str, Any]], on_text: TextCal
     return msg
 
 
+LOCAL_TIMEOUT = 900.0  # seconds; a model on your own computer can need minutes for one answer
+
+
 def make_client(cfg: Any, http: HttpClient | None = None,
                 on_text: TextCallback | None = None) -> OpenAICompatibleClient | AnthropicClient:
     """Build the client that matches the configured provider's protocol.
@@ -541,5 +598,8 @@ def make_client(cfg: Any, http: HttpClient | None = None,
     """
     if getattr(cfg, "api", "openai") == "anthropic":
         return AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http, on_text=on_text)
-    return OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http,
-                                  auth=getattr(cfg, "auth", "bearer"), on_text=on_text)
+    client = OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http,
+                                    auth=getattr(cfg, "auth", "bearer"), on_text=on_text)
+    if urlsplit(cfg.base_url).hostname in {"localhost", "127.0.0.1", "::1"}:
+        client.timeout = LOCAL_TIMEOUT
+    return client

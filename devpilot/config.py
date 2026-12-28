@@ -41,24 +41,21 @@ def _p(name: str, url: str, key_env: str | None, model: str, note: str = "", **k
 # --base-url (provider "custom"), and you can name your own in a providers
 # file (see load_custom_providers).
 PROVIDERS: dict[str, Provider] = {p.name: p for p in [
-    _p("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-2.5-flash",
+    _p("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-3.8-flash",
        "Google Gemini; has a free tier"),
     _p("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter/auto",
        "hundreds of models behind one key; some are free"),
-    _p("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4.1-mini", "OpenAI"),
-    _p("anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-opus-5-5",
+    _p("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-6-luna", "OpenAI"),
+    _p("anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-opus-5-6",
        "Anthropic Claude, through the native Messages API", api="anthropic"),
-    _p("github", "https://models.github.ai/inference", "GITHUB_TOKEN", "openai/gpt-4.1-mini",
-       "GitHub Models; free with a GitHub account"),
-    _p("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile", "Groq"),
+    _p("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-120b", "Groq"),
     _p("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-large-latest", "Mistral AI"),
-    _p("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-chat", "DeepSeek"),
-    _p("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY", "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-       "Together AI"),
+    _p("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-flash", "DeepSeek"),
+    _p("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY", "zai-org/GLM-5.3-Flash", "Together AI"),
     _p("fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY",
-       "accounts/fireworks/models/llama-v3p3-70b-instruct", "Fireworks AI"),
-    _p("xai", "https://api.x.ai/v1", "XAI_API_KEY", "grok-4", "xAI Grok"),
-    _p("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "llama-3.3-70b", "Cerebras"),
+       "accounts/fireworks/models/glm-5p3-flash", "Fireworks AI"),
+    _p("xai", "https://api.x.ai/v1", "XAI_API_KEY", "grok-4.7", "xAI Grok"),
+    _p("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "gpt-oss-120b", "Cerebras"),
     _p("huggingface", "https://router.huggingface.co/v1", "HF_TOKEN", "openai/gpt-oss-120b",
        "Hugging Face inference providers"),
     _p("azure", "", "AZURE_OPENAI_API_KEY", "",
@@ -69,9 +66,9 @@ PROVIDERS: dict[str, Provider] = {p.name: p for p in [
     _p("llamacpp", "http://localhost:8080/v1", None, "local", "a llama.cpp server; no key"),
 ]}
 
-# Picked in this order when no provider is chosen. GitHub Models and Hugging
-# Face are left out on purpose: GITHUB_TOKEN and HF_TOKEN are often set for
-# other reasons. Azure needs an endpoint, so it is never picked automatically.
+# Picked in this order when no provider is chosen. Hugging Face is left out on
+# purpose: HF_TOKEN is often set for other reasons. Azure needs an endpoint, so
+# it is never picked automatically.
 AUTO_ORDER = ["gemini", "openrouter", "openai", "anthropic", "groq", "mistral", "deepseek", "together",
               "fireworks", "xai", "cerebras"]
 
@@ -241,7 +238,7 @@ def all_providers(env: dict[str, str] | None = None) -> dict[str, Provider]:
 def split_model(spec: str | None, providers: dict[str, Provider]) -> tuple[str | None, str | None]:
     """Split ``provider:model`` into its parts.
 
-    ``groq:llama-3.3-70b-versatile`` names Groq; ``qwen2.5-coder:7b`` is an
+    ``groq:openai/gpt-oss-120b`` names Groq; ``qwen2.5-coder:7b`` is an
     Ollama model name, because ``qwen2.5-coder`` is not a provider.
     """
     if not spec:

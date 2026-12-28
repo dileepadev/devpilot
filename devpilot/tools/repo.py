@@ -38,13 +38,18 @@ SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template"}
 GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "branch", "ls-files", "rev-parse", "shortlog",
                  "describe", "remote", "tag", "grep"}
 # Options that make a read-only git command write a file (--output), run a program
-# (--open-files-in-pager), or read files outside the repository or that git ignores, such as .env.
+# (--open-files-in-pager, --ext-diff), or read files outside the repository or that git ignores, such as .env.
+# The last four would hide which file a line comes from, and so a secret file from _check_git_output.
 # Git accepts any unique prefix of a long option, so prefixes are refused too.
-GIT_UNSAFE_OPTIONS = ("--output", "--open-files-in-pager", "--no-index", "--untracked", "--no-exclude-standard",
-                      "--contents", "--ignore-revs-file")
+GIT_UNSAFE_OPTIONS = ("--output", "--open-files-in-pager", "--ext-diff", "--no-index", "--untracked",
+                      "--no-exclude-standard", "--contents", "--ignore-revs-file",
+                      "--check", "--line-prefix", "--no-name-only", "--no-files-with-matches")
 # Short forms: grep -O runs a program, grep -f and blame -S read a file.
 GIT_UNSAFE_SHORT = {"grep": "Of", "blame": "S"}
 GIT_SHORT_WITH_VALUE = "eABCmL"  # the rest of the argument is the option's value
+# The line above each file's changes, also behind the lines that --graph draws. It names the file.
+_DIFF_HEADER = re.compile(r"(?:^|\0)[ |\\/*_]*diff --(?:git|cc|combined) ([^\n\0]+)", re.MULTILINE)
+_COLOUR = re.compile(r"\x1b\[[0-9;]*[mK]")
 
 MAX_READ_LINES = 400
 MAX_FILE_BYTES = 2_000_000
@@ -243,7 +248,8 @@ class RepoTools:
                 if len(hits) > max_results * 3:
                     break
         if not hits:
-            return f"No matches for {pattern!r}."
+            hint = f" in files matching {glob!r}. Try without glob, or with one such as '*.py'." if glob else "."
+            return f"No matches for {pattern!r}{hint}"
         extra = f"\n… {len(hits) - max_results} more matches; narrow the search" if len(hits) > max_results else ""
         return "\n".join(hits[:max_results]) + extra
 
@@ -259,9 +265,15 @@ class RepoTools:
         if parts[0] in {"branch", "tag"} and any(a.startswith("-d") or a.startswith("-D") or a in {"-m", "-M", "--delete"} for a in parts[1:]):
             raise ToolError(f"changing {parts[0]}es is not allowed here")
         self._check_git_args(parts[0], parts[1:])
+        self._check_git_objects(parts[0], parts[1:])
         if parts[0] in {"branch", "tag"} and parts[1:] != ["--show-current"]:
             parts.insert(1, "--list")  # names are patterns to list, never a new branch or tag
-        return self._run(["git", "--no-pager", *parts], timeout=60)
+        if parts[0] in {"diff", "log", "show"}:
+            parts.insert(1, "--no-ext-diff")  # a diff program from the user's git config prints no headers to check
+        # core.quotepath: names such as café.key as they are, not as escapes
+        out = self._run(["git", "--no-pager", "-c", "core.quotepath=false", *parts], timeout=60)
+        self._check_git_output(out)
+        return out
 
     def _check_git_args(self, sub: str, args: list[str]) -> None:
         """Refuse git options that write, run a program or read outside the repository, and such paths."""
@@ -271,6 +283,8 @@ class RepoTools:
                 paths_only = paths_only or arg == "--"
                 if arg != "--":
                     self._check_git_path(arg)
+                    if sub == "blame" and is_secret_file(Path(arg)):  # also one that only an old commit has
+                        raise ToolError(f"{arg} looks like a secrets file, so devpilot does not read it.")
                 continue
             name, _, value = arg.partition("=")
             if name.startswith("--"):
@@ -295,6 +309,46 @@ class RepoTools:
             raise ToolError(f"'{value}' is outside the repository; only files under {self.root} are allowed.")
         if is_secret_file(p):
             raise ToolError(f"{value} looks like a secrets file, so devpilot does not read it.")
+
+    def _git_quiet(self, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True,
+                              env=self._safe_env(), timeout=60)
+        return os.fsdecode(proc.stdout)
+
+    def _check_git_objects(self, sub: str, args: list[str]) -> None:
+        """Refuse a secret file named as commit:path, by its hash, or found by git grep in any commit."""
+        if sub in {"branch", "tag"} and any("%(raw" in a for a in args):  # a tag can point to a file's content
+            raise ToolError(f"git {sub} with %(raw) is not allowed here; use %(contents).")
+        if sub == "grep":  # -l lists the files that match, whatever else is asked for
+            found = re.split(r"[\0\n]", self._git_quiet("grep", "-l", "-z", *args))
+            self._refuse_secret_names([n.rpartition(":")[2] for n in found])
+            args = [a for a in args if a in found]  # not the pattern, which can look like a hash
+        for before, arg in zip(["", *args], args[:args.index("--")] if "--" in args else args):
+            if arg.startswith(("-", ":(", ":!", ":^")) or before == "-n":  # an option, a path to leave out, a number
+                continue
+            for name in {arg, *re.split(r"\.{2,3}", arg)}:  # a..b names two
+                if ":" in name:
+                    if is_secret_file(Path(name.rpartition(":")[2])):
+                        raise ToolError(f"{name} looks like a secrets file, so devpilot does not read it, "
+                                        "in any commit.")
+                elif name and self._git_quiet("cat-file", "-t", name + "^{}").strip() == "blob":
+                    raise ToolError(f"{name} is a file's content without its name. Name it as commit:path instead.")
+
+    def _check_git_output(self, out: str) -> None:
+        """Refuse output with the changes of a secret file, such as a commit that added .env."""
+        names: list[str] = []
+        for header in _DIFF_HEADER.findall(_COLOUR.sub("", out)):
+            text = header.replace('"', "").strip()
+            half = len(text) // 2  # "a/my file b/my file": a name with spaces is half of the line
+            names += [re.sub(r"^[a-z]/", "", n) for n in (*text.split(), text[:half], text[half + 1:])]
+        self._refuse_secret_names(names)
+
+    def _refuse_secret_names(self, names: list[str]) -> None:
+        secret = sorted({n for n in names if n and is_secret_file(Path(n))})
+        if secret:
+            leave_out = " ".join(shlex.quote(f":(top,exclude){n}") for n in secret[:10])
+            raise ToolError(f"That would show the content of secrets files ({', '.join(secret[:10])}), which devpilot "
+                            f"does not read, in any commit. Leave them out: add -- . {leave_out}")
 
     def project_info(self) -> str:
         """Detect languages, package managers, scripts and test commands."""
