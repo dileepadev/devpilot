@@ -1,6 +1,12 @@
 # devpilot
 
-A software engineering agent for your terminal. One CLI that:
+A software engineering agent for your terminal. It works in your repository, and asks before it changes a file or runs a command.
+
+![devpilot fix in a terminal: it asks to run the failing tests, finds the bug, shows a one-line diff to approve, and runs the tests again, which pass](docs/assets/devpilot-fix.png)
+
+*A real `devpilot fix` run on a small demo project with a 2.5 GB local model, replayed with approvals on and shortened where you see ⋯.*
+
+One CLI that:
 
 - **answers questions about any codebase** by searching and reading the code itself, with `path:line` references
 - **fixes bugs**: runs your tests, finds the root cause, edits the code and re-runs the tests to prove it
