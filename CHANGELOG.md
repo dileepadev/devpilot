@@ -13,16 +13,40 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ## [Unreleased]
 
-### Added - Unreleased
+## [v0.1.0] - 2026-12-31
 
+The first release. "Fixed" and "Changed" are measured against earlier versions on `main`.
+
+### Added - v0.1.0
+
+- The agent for your repository: `devpilot ask`, `explain`, `plan`, `fix`, `review`, `commit` and `chat` read and search the code, answer with `path:line` references, run the tests and edit files (fixes #8, #10, #15)
+- The approval gate: every edit and command asks first, `--yes` approves routine ones, and dangerous commands ask a person every time; file tools stay inside the repository and never open secret files, and secrets are masked in tool output (refs #9)
+- `devpilot deploy` finds out why a deployment is failing, with read-only tools for Vercel, Supabase and GitHub Actions (fixes #12, #13, #14)
+- `devpilot doctor` shows the provider, model, test command and integrations in use (fixes #10)
 - Model choice from any provider: 17 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
 - Answers stream as the model writes them, for OpenAI-compatible and Anthropic providers, with tool calls rebuilt from their pieces and a fallback for providers that don't stream; `--stream`, `--no-stream` and `DEVPILOT_STREAM` (fixes #19)
 - Read-only Netlify tools (sites, deploys, a deploy's error) and Sentry tools (issues, an issue's latest exception and stack frames), each registered only when its token is set (fixes #23)
 - `devpilot pr [number]` reviews a GitHub pull request from its diff and check results, read-only; `--post` posts the review as a comment only after a person approves it, even with `--yes` (fixes #21)
 - `devpilot deploy --watch` checks Vercel, Netlify and GitHub Actions at a safe interval and explains each new failure, then keeps watching; `--interval` and `--max-checks` (fixes #22)
 - `devpilot providers` lists every provider and whether its key is set; `devpilot models` lists the models a provider offers (fixes #28)
+- Community standards (refs #3):
+  - [.github/ISSUE_TEMPLATE/](./.github/ISSUE_TEMPLATE) - Issue templates, including agent behavior reports, tasks and plans; blank issues are turned off
+  - [.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md) - Pull request template with a **Safety impact** section
+  - [BRANCH_NAMING_GUIDELINES.md](./BRANCH_NAMING_GUIDELINES.md), [COMMIT_MESSAGE_GUIDELINES.md](./COMMIT_MESSAGE_GUIDELINES.md), [PULL_REQUEST_GUIDELINES.md](./PULL_REQUEST_GUIDELINES.md)
+  - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CONTRIBUTING.md](./CONTRIBUTING.md), [SECURITY.md](./SECURITY.md)
+  - [CHANGELOG.md](./CHANGELOG.md), [VERSIONING.md](./VERSIONING.md), [TODO.md](./TODO.md), [LICENSE](./LICENSE)
+  - Agent instructions: [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md)
+  - Markdown lint configuration: [.markdownlint.jsonc](./.markdownlint.jsonc)
+  - CodeQL code scanning for Python and GitHub Actions, and Dependabot for pip and GitHub Actions
 
-### Fixed - Unreleased
+### Changed - v0.1.0
+
+- Default models are ones that providers still offer: Gemini, OpenAI, Anthropic, Groq, DeepSeek, Together, Fireworks, xAI and Cerebras had retired or replaced theirs; the GitHub Models provider is gone, because GitHub shut the service down in July 2026 (refs #18)
+- Tests and CodeQL run on pushes to `dev` as well as `main`, and Dependabot opens its updates against `dev` (refs #27)
+- CI runs markdownlint on every Markdown file with the repo config (refs #17)
+- The README covers every command with an example, what devpilot never does without asking, approval modes, all providers and every deploy integration with its token, and a test checks that each command in it parses (fixes #17)
+
+### Fixed - v0.1.0
 
 - Supabase logs work again: they come from the Management API's `logs` endpoint, because Supabase removed `logs.all` in September 2026, and Postgres errors are found by their severity as well as their words; Vercel projects and deployments use the versions Vercel documents today (refs #18)
 - Tool calls work with models that need their own fields sent back (Gemini's thought signatures, DeepSeek's `reasoning_content`, OpenRouter's `reasoning_details`) and with OpenAI models that take tools only without reasoning; a local model gets 15 minutes for an answer instead of 2; and `search_code` says when the `glob` may be why nothing matched (refs #18)
@@ -35,43 +59,22 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 - The `tests` workflow checks out SHA-256 repositories: `actions/checkout@v7.0.1` and `actions/setup-python@v7` (fixes #27)
 - Python tests run with `python3` where there is no `python` command, as on macOS, Debian and Ubuntu, instead of failing with `python: not found` (fixes #37)
 
-### Changed - Unreleased
-
-- Default models are ones that providers still offer: Gemini, OpenAI, Anthropic, Groq, DeepSeek, Together, Fireworks, xAI and Cerebras had retired or replaced theirs; the GitHub Models provider is gone, because GitHub shut the service down in July 2026 (refs #18)
-- Tests and CodeQL run on pushes to `dev` as well as `main`, and Dependabot opens its updates against `dev` (refs #27)
-- CI runs markdownlint on every Markdown file with the repo config (refs #17)
-- The README covers every command with an example, what devpilot never does without asking, approval modes, all providers and every deploy integration with its token, and a test checks that each command in it parses (fixes #17)
-
-## [v0.1.0] - Work in progress
-
-### Added - v0.1.0
-
-- Community standards (refs #3):
-  - [.github/ISSUE_TEMPLATE/](./.github/ISSUE_TEMPLATE) - Issue templates, including agent behavior reports, tasks and plans; blank issues are turned off
-  - [.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md) - Pull request template with a **Safety impact** section
-  - [BRANCH_NAMING_GUIDELINES.md](./BRANCH_NAMING_GUIDELINES.md), [COMMIT_MESSAGE_GUIDELINES.md](./COMMIT_MESSAGE_GUIDELINES.md), [PULL_REQUEST_GUIDELINES.md](./PULL_REQUEST_GUIDELINES.md)
-  - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CONTRIBUTING.md](./CONTRIBUTING.md), [SECURITY.md](./SECURITY.md)
-  - [CHANGELOG.md](./CHANGELOG.md), [VERSIONING.md](./VERSIONING.md), [TODO.md](./TODO.md), [LICENSE](./LICENSE)
-  - Agent instructions: [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md)
-  - Markdown lint configuration: [.markdownlint.jsonc](./.markdownlint.jsonc)
-  - CodeQL code scanning for Python and GitHub Actions, and Dependabot for pip and GitHub Actions
-
 <!-- Release entry template:
 
-## [v0.1.0] - YYYY-MM-DD
+## [vX.Y.Z] - YYYY-MM-DD
 
-### Added - v0.1.0
-
-- ...
-
-### Changed - v0.1.0
+### Added - vX.Y.Z
 
 - ...
 
-### Fixed - v0.1.0
+### Changed - vX.Y.Z
+
+- ...
+
+### Fixed - vX.Y.Z
 
 - ...
 -->
 
-[Unreleased]: https://github.com/dileepadev/devpilot/commits/main
-[v0.1.0]: https://github.com/dileepadev/devpilot/commits/v0.1.0
+[Unreleased]: https://github.com/dileepadev/devpilot/compare/v0.1.0...main
+[v0.1.0]: https://github.com/dileepadev/devpilot/releases/tag/v0.1.0
