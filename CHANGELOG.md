@@ -23,6 +23,7 @@ The first release. "Fixed" and "Changed" are measured against earlier versions o
 - The approval gate: every edit and command asks first, `--yes` approves routine ones, and dangerous commands ask a person every time; file tools stay inside the repository and never open secret files, and secrets are masked in tool output (refs #9)
 - `devpilot deploy` finds out why a deployment is failing, with read-only tools for Vercel, Supabase and GitHub Actions (fixes #12, #13, #14)
 - `devpilot doctor` shows the provider, model, test command and integrations in use (fixes #10)
+- The README opens with an image of `devpilot fix`, from the failing test to the approved edit and the passing tests (refs #16)
 - Model choice from any provider: 17 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
 - Answers stream as the model writes them, for OpenAI-compatible and Anthropic providers, with tool calls rebuilt from their pieces and a fallback for providers that don't stream; `--stream`, `--no-stream` and `DEVPILOT_STREAM` (fixes #19)
 - Read-only Netlify tools (sites, deploys, a deploy's error) and Sentry tools (issues, an issue's latest exception and stack frames), each registered only when its token is set (fixes #23)
