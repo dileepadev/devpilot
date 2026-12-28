@@ -41,7 +41,7 @@ assignees: "dileepadev"
 
 <!-- example:
 - 📦 Version: [e.g. 0.1.0 or commit SHA]
-- 🤖 Provider and model: [e.g. gemini / gemini-2.5-flash]
+- 🤖 Provider and model: [e.g. gemini / gemini-3.8-flash]
 - 🧭 Command: [ask / explain / plan / fix / review / deploy / commit / chat]
 - 🐍 Python / OS: [e.g. 3.12, Ubuntu 24.04]
 -->

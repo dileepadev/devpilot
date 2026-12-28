@@ -15,7 +15,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Added - Unreleased
 
-- Model choice from any provider: 18 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
+- Model choice from any provider: 17 built-in providers, `provider:model` names, a native Anthropic Messages API client, Azure OpenAI, local servers, any custom endpoint, and your own named endpoints in a providers file (fixes #28)
 - Answers stream as the model writes them, for OpenAI-compatible and Anthropic providers, with tool calls rebuilt from their pieces and a fallback for providers that don't stream; `--stream`, `--no-stream` and `DEVPILOT_STREAM` (fixes #19)
 - Read-only Netlify tools (sites, deploys, a deploy's error) and Sentry tools (issues, an issue's latest exception and stack frames), each registered only when its token is set (fixes #23)
 - `devpilot pr [number]` reviews a GitHub pull request from its diff and check results, read-only; `--post` posts the review as a comment only after a person approves it, even with `--yes` (fixes #21)
@@ -24,6 +24,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- Tool calls work with models that need their own fields sent back (Gemini's thought signatures, DeepSeek's `reasoning_content`, OpenRouter's `reasoning_details`) and with OpenAI models that take tools only without reasoning; a local model gets 15 minutes for an answer instead of 2; and `search_code` says when the `glob` may be why nothing matched (refs #18)
 - The `git` tool no longer shows a secret file from history, whether by `commit:path`, a commit's changes, `log -p`, `grep`, `blame` or a file's hash, and says how to leave the file out; and commands that name `.env`, a private key or a credentials file always ask a person, even with `--yes` (refs #9)
 - The read-only `git` tool refuses options that write a file, run a program or read outside the repository or a secret file, and `git branch` and `git tag` only list; the dangerous-command list also catches `rm --recursive --force`, git global options such as `git -C . push`, `vercel --prod`, `netlify deploy`, `gh` commands that post to GitHub and more package publishers (refs #9)
 - Secrets stay out of the model's context in more places: `search_code` never searches a secret file, whatever path, glob or link it is given; `review` and `commit` mask secrets in the diff, and leave secret files out of it; notes files that link out of the repository are ignored; and redaction also masks prefixed names (`DB_PASSWORD=`), quoted JSON values, passwords in URLs, private keys, more token shapes and every provider key that is set (refs #9)
@@ -35,6 +36,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Changed - Unreleased
 
+- Default models are ones that providers still offer: Gemini, OpenAI, Anthropic, Groq, DeepSeek, Together, Fireworks, xAI and Cerebras had retired or replaced theirs; the GitHub Models provider is gone, because GitHub shut the service down in July 2026 (refs #18)
 - Tests and CodeQL run on pushes to `dev` as well as `main`, and Dependabot opens its updates against `dev` (refs #27)
 - CI runs markdownlint on every Markdown file with the repo config (refs #17)
 - The README covers every command with an example, what devpilot never does without asking, approval modes, all providers and every deploy integration with its token, and a test checks that each command in it parses (fixes #17)

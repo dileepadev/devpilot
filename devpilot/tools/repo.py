@@ -248,7 +248,8 @@ class RepoTools:
                 if len(hits) > max_results * 3:
                     break
         if not hits:
-            return f"No matches for {pattern!r}."
+            hint = f" in files matching {glob!r}. Try without glob, or with one such as '*.py'." if glob else "."
+            return f"No matches for {pattern!r}{hint}"
         extra = f"\n… {len(hits) - max_results} more matches; narrow the search" if len(hits) > max_results else ""
         return "\n".join(hits[:max_results]) + extra
 

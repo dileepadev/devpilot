@@ -55,7 +55,7 @@ def test_unknown_provider_lists_choices(tmp_path):
 
 def test_anthropic_is_auto_picked_after_openai(tmp_path):
     c = cfg(tmp_path, {"ANTHROPIC_API_KEY": "a" * 20})
-    assert c.provider == "anthropic" and c.api == "anthropic" and c.model == "claude-opus-5-5"
+    assert c.provider == "anthropic" and c.api == "anthropic" and c.model == "claude-opus-5-6"
 
 
 def test_local_servers_need_no_key(tmp_path):
@@ -228,10 +228,10 @@ def test_providers_command_shows_key_state_without_values(tmp_path, ui):
 
 
 def test_models_command_lists_and_marks_current(repo, ui):
-    t = FakeTransport({"/models": {"data": [{"id": "llama-3.3-70b-versatile"}, {"id": "gemma2-9b-it"}]}})
+    t = FakeTransport({"/models": {"data": [{"id": "openai/gpt-oss-120b"}, {"id": "gemma2-9b-it"}]}})
     code = main(["models", "-C", str(repo)], ui=ui, http=HttpClient(t), env={"GROQ_API_KEY": "g" * 20})
     out = ui.out.getvalue()
-    assert code == 0 and "* llama-3.3-70b-versatile" in out and "  gemma2-9b-it" in out
+    assert code == 0 and "* openai/gpt-oss-120b" in out and "  gemma2-9b-it" in out
     assert t.requests[0].headers["Authorization"] == "Bearer " + "g" * 20
 
 
