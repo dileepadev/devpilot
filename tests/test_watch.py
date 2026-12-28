@@ -44,7 +44,7 @@ def runs(*items):
 # --------------------------------------------------------------- sources
 def test_sources_map_states_and_only_get():
     t = FakeTransport({
-        "/v6/deployments": vercel(("dpl_2", "BUILDING"), ("dpl_1", "ERROR")),
+        "/v7/deployments": vercel(("dpl_2", "BUILDING"), ("dpl_1", "ERROR")),
         "/sites/s1/deploys": [{"id": "n1", "state": "ready", "context": "production", "branch": "main"}],
         "/actions/runs": runs((9, "in_progress", None), (8, "completed", "timed_out"), (7, "completed", "cancelled")),
     })
@@ -135,7 +135,7 @@ def test_ctrl_c_stops_cleanly(ui):
 # --------------------------------------------------------------- CLI
 def test_deploy_watch_explains_a_new_failure_with_read_only_tools(repo, ui):
     t = FakeTransport({
-        "/v6/deployments": scripted(vercel(("dpl_1", "READY")), vercel(("dpl_2", "BUILDING"), ("dpl_1", "READY")),
+        "/v7/deployments": scripted(vercel(("dpl_1", "READY")), vercel(("dpl_2", "BUILDING"), ("dpl_1", "READY")),
                                     vercel(("dpl_2", "ERROR"), ("dpl_1", "READY"))),
         "/v13/deployments/dpl_2": {"uid": "dpl_2", "state": "ERROR", "errorMessage": "Module not found"},
     })
@@ -171,7 +171,7 @@ def test_interval_below_the_minimum_is_refused(repo, ui, capsys):
 
 
 def test_deploy_watch_keeps_going_when_explaining_fails(repo, ui):
-    t = FakeTransport({"/v6/deployments": scripted(vercel(("dpl_1", "BUILDING")), vercel(("dpl_1", "ERROR")))})
+    t = FakeTransport({"/v7/deployments": scripted(vercel(("dpl_1", "BUILDING")), vercel(("dpl_1", "ERROR")))})
 
     class Broken(FakeModel):
         def chat(self, messages, tools=None):
@@ -184,7 +184,7 @@ def test_deploy_watch_keeps_going_when_explaining_fails(repo, ui):
 
 
 def test_vercel_rate_limit_is_a_warning_not_a_crash(repo, ui):
-    t = FakeTransport({"/v6/deployments": Response(429, {}, '{"error": {"message": "rate limited"}}')})
+    t = FakeTransport({"/v7/deployments": Response(429, {}, '{"error": {"message": "rate limited"}}')})
     env = {"DEVPILOT_PROVIDER": "ollama", "VERCEL_TOKEN": "vercel_token_123456"}
     code = main(["deploy", "--watch", "--max-checks", "2", "-C", str(repo)], model=FakeModel([]), ui=ui, env=env,
                 http=HttpClient(t), sleep=Clock(), interactive=False)

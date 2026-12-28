@@ -69,7 +69,7 @@ def _actions_status(status: str, conclusion: str | None) -> str:
 def vercel_source(integ: Integrations, http: HttpClient) -> Fetch:
     def fetch() -> list[Deployment]:
         params: dict[str, Any] = {"limit": RECENT, "projectId": integ.vercel_project, "teamId": integ.vercel_team_id}
-        data = http.get_json(f"{VERCEL_API}/v6/deployments", params=params,
+        data = http.get_json(f"{VERCEL_API}/v7/deployments", params=params,
                              headers={"Authorization": f"Bearer {integ.vercel_token}"})
         out = []
         for d in data.get("deployments", []):
