@@ -27,6 +27,14 @@ def test_a_run_with_a_long_commit_message_stays_on_one_line(repo):
     assert out.count("\n") == 1
 
 
+def test_an_empty_list_names_the_filter_that_may_be_why(repo):
+    # A small model looked only at main, saw "No workflow runs found." and reported that everything was healthy.
+    github = GitHubCITools(Integrations(github_token="g" * 20), HttpClient(FakeTransport({"/actions/runs": {}})), repo)
+    assert github.recent_runs("a/b", branch="main", status="failure") == (
+        "No workflow runs found with branch main, status failure. There can be others: try again without that filter.")
+    assert github.recent_runs("a/b") == "No workflow runs found."
+
+
 def test_gemini_wraps_its_errors_in_a_list():
     body = json.dumps([{"error": {"code": 400, "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT"}}])
     with pytest.raises(HttpError, match="^HTTP 400: Please pass a valid API key$"):

@@ -49,6 +49,12 @@ def _subject(message: Any, n: int = 80) -> str:
     return _short(str(message or "").strip().partition("\n")[0], n)
 
 
+def _nothing(what: str, **filters: Any) -> str:
+    """An empty result that names its filters, so that it is not taken for "nothing is wrong"."""
+    used = ", ".join(f"{k} {v}" for k, v in filters.items() if v)
+    return f"No {what} found" + (f" with {used}. There can be others: try again without that filter." if used else ".")
+
+
 def _segment(value: Any) -> str:
     """One part of a URL path. The model names ids, and '../' or '?' in one could reach another endpoint."""
     text = str(value).strip()
@@ -105,7 +111,7 @@ class VercelTools:
                 + (f" | commit {sha} \"{_subject(commit)}\"" if commit or sha else "")
                 + (f" | branch {meta.get('githubCommitRef')}" if meta.get("githubCommitRef") else "")
             )
-        return "\n".join(rows) or "No deployments found for that filter."
+        return "\n".join(rows) or _nothing("deployments", project=project, state=state, target=target)
 
     def get_deployment(self, id_or_url: str) -> str:
         d = self._get(f"/v13/deployments/{_segment(id_or_url.replace('https://', '').strip('/'))}")
@@ -342,7 +348,7 @@ class GitHubCITools:
             f"{_subject((x.get('head_commit') or {}).get('message'))}"
             for x in data.get("workflow_runs", [])
         ]
-        return "\n".join(rows) or "No workflow runs found."
+        return "\n".join(rows) or _nothing("workflow runs", branch=branch, status=status)
 
     def failed_jobs(self, run_id: int, repo: str | None = None, log_lines: int = 80) -> str:
         r = self._repo(repo)
@@ -525,7 +531,7 @@ class NetlifyTools:
                 + (f" | \"{_subject(d.get('title'))}\"" if d.get("title") else "")
                 + (f" | error: {_short(d.get('error_message'), 200)}" if d.get("error_message") else "")
             )
-        return "\n".join(rows) or "No Netlify deploys found for that filter."
+        return "\n".join(rows) or _nothing("Netlify deploys", state=state)
 
     def deploy(self, deploy_id: str) -> str:
         d = self._get(f"/deploys/{_segment(deploy_id)}")
