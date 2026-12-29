@@ -49,6 +49,7 @@ The first release. "Fixed" and "Changed" are measured against earlier versions o
 
 ### Fixed - v0.1.0
 
+- Rate limits: devpilot waits as long as the provider asks, also when only the message says so, as with Gemini; says that it is waiting; and stops at once at a limit per day instead of spending more requests; `devpilot models` marks the Gemini model in use (refs #18)
 - `fix` no longer gets stuck on an edit it has right: `read_file` separates line numbers from the code with `|`, and `edit_file` accepts text whose only mistake is the same extra or missing indentation on every line (refs #18)
 - Found by running the deploy tools on real accounts: a deployment or run with a long commit message stays on one line, and an error from Gemini shows its message instead of raw JSON; an empty list of deployments or runs names the filter that may be why; the README says that `--yes` skips the question for routine actions (refs #18)
 - Security review before v0.1.0 (refs #9): the `git` tool can no longer change remotes or create branches (`remote -v add`, `--no-list`); file tools stay out of `.git`; approval prompts and answers show control characters instead of obeying them; ids in the deploy tools can't reach another API endpoint; output is masked before it is cut; and more secret files and dangerous commands are recognized

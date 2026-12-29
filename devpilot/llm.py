@@ -87,10 +87,33 @@ class LLMError(Exception):
     pass
 
 
-def _retry_delay(resp_headers: dict[str, str], attempt: int) -> float:
+_RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
+MAX_WAIT = 90  # seconds. A limit per minute is worth waiting for; one per day is not.
+_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _retry_delay(resp_headers: dict[str, str], body: str, attempt: int) -> float:
+    """How long the provider asks to wait: in a header, or in its message ("Please retry in 52.3s", "try again in 6m0s")."""
     retry_after = resp_headers.get("retry-after", "")
-    delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 2 ** attempt
-    return min(delay, 30)
+    if retry_after.replace(".", "", 1).isdigit():
+        return float(retry_after)
+    said = re.search(r"\b(?:retry|try again) in ((?:\d+(?:\.\d+)?(?:ms|[smhd]))+)", body, re.IGNORECASE)
+    if said:
+        parts = re.findall(r"([\d.]+)(ms|[smhd])", said.group(1).lower())
+        return sum(float(n) * _UNITS[unit] for n, unit in parts) + 1  # a moment more: just before is refused again
+    return 2 ** attempt
+
+
+def _wait_to_retry(client: Any, status: int, resp_headers: dict[str, str], body: str, attempt: int) -> bool:
+    """Wait before the next attempt. False when the provider asks for longer than MAX_WAIT: trying sooner only fails."""
+    delay = _retry_delay(resp_headers, body, attempt)
+    if delay > MAX_WAIT:
+        return False
+    if client.on_wait and delay >= 5:
+        why = "The model provider's rate limit is reached" if status == 429 else f"The model provider is busy (HTTP {status})"
+        client.on_wait(f"{why}. Trying again in {delay:.0f}s.")
+    client._sleep(delay)
+    return True
 
 
 def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: dict[str, Any]) -> Any:
@@ -106,10 +129,10 @@ def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: 
                 continue
             hint = " Is Ollama running?" if ":11434" in client.base_url else ""
             raise LLMError(f"Could not reach the model at {client.base_url}.{hint} ({e})") from e
-        if resp.status in (429, 500, 502, 503, 504, 529) and attempt < client.max_retries:
+        if resp.status in _RETRY_STATUSES and attempt < client.max_retries:
             attempt += 1
-            client._sleep(_retry_delay(resp.headers, attempt))
-            continue
+            if _wait_to_retry(client, resp.status, resp.headers, resp.text, attempt):
+                continue
         try:
             raise_for_status(resp)
         except HttpError as e:
@@ -140,17 +163,16 @@ def _stream_with_retries(client: Any, url: str, headers: dict[str, str],
                 continue
             hint = " Is Ollama running?" if ":11434" in client.base_url else ""
             raise LLMError(f"Could not reach the model at {client.base_url}.{hint} ({e})") from e
-        if resp.status in (429, 500, 502, 503, 504, 529) and attempt < client.max_retries:
-            resp.read_text()
+        body = resp.read_text() if resp.status >= 400 else ""
+        if resp.status in _RETRY_STATUSES and attempt < client.max_retries:
             attempt += 1
-            client._sleep(_retry_delay(resp.headers, attempt))
-            continue
+            if _wait_to_retry(client, resp.status, resp.headers, body, attempt):
+                continue
         if resp.status in _NO_STREAM_STATUSES:
-            resp.read_text()
             return None
         if resp.status >= 400:
             try:
-                raise_for_status(Response(resp.status, resp.headers, resp.read_text()))
+                raise_for_status(Response(resp.status, resp.headers, body))
             except HttpError as e:
                 raise LLMError(f"The model provider returned an error. {e}") from e
         return resp
@@ -273,7 +295,7 @@ def _model_ids(data: Any) -> list[str]:
             ids.append(str(item.get("id") or item.get("name") or ""))
         elif isinstance(item, str):
             ids.append(item)
-    return sorted(i for i in ids if i)
+    return sorted(i.removeprefix("models/") for i in ids if i)  # Gemini lists models/gemini-..., but takes both
 
 
 class OpenAICompatibleClient:
@@ -303,6 +325,7 @@ class OpenAICompatibleClient:
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
+        self.on_wait: TextCallback | None = None  # told about each longer wait
 
     def _headers(self) -> dict[str, str]:
         if not self.api_key:
@@ -420,6 +443,7 @@ class AnthropicClient:
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
+        self.on_wait: TextCallback | None = None  # told about each longer wait
 
     def _headers(self) -> dict[str, str]:
         headers = {"anthropic-version": ANTHROPIC_VERSION}
@@ -591,15 +615,20 @@ LOCAL_TIMEOUT = 900.0  # seconds; a model on your own computer can need minutes 
 
 
 def make_client(cfg: Any, http: HttpClient | None = None,
-                on_text: TextCallback | None = None) -> OpenAICompatibleClient | AnthropicClient:
+                on_text: TextCallback | None = None,
+                on_wait: TextCallback | None = None) -> OpenAICompatibleClient | AnthropicClient:
     """Build the client that matches the configured provider's protocol.
 
     Pass ``on_text`` to stream: it gets each piece of the answer as it arrives.
+    ``on_wait`` gets a line of text before each longer wait for a rate limit.
     """
     if getattr(cfg, "api", "openai") == "anthropic":
-        return AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http, on_text=on_text)
+        claude = AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http, on_text=on_text)
+        claude.on_wait = on_wait
+        return claude
     client = OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http,
                                     auth=getattr(cfg, "auth", "bearer"), on_text=on_text)
+    client.on_wait = on_wait
     if urlsplit(cfg.base_url).hostname in {"localhost", "127.0.0.1", "::1"}:
         client.timeout = LOCAL_TIMEOUT
     return client
