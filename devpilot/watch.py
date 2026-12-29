@@ -15,7 +15,7 @@ from typing import Any, Callable
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError
 from devpilot.tools import ToolError
-from devpilot.tools.deploy import (GITHUB_API, NETLIFY_API, VERCEL_API, detect_github_repo,
+from devpilot.tools.deploy import (GITHUB_API, NETLIFY_API, VERCEL_API, _segment, detect_github_repo,
                                    detect_netlify_site)
 from devpilot.ui import UI
 
@@ -85,7 +85,7 @@ def vercel_source(integ: Integrations, http: HttpClient) -> Fetch:
 
 def netlify_source(integ: Integrations, http: HttpClient, site: str) -> Fetch:
     def fetch() -> list[Deployment]:
-        data = http.get_json(f"{NETLIFY_API}/sites/{site}/deploys", params={"per_page": RECENT},
+        data = http.get_json(f"{NETLIFY_API}/sites/{_segment(site)}/deploys", params={"per_page": RECENT},
                              headers={"Authorization": f"Bearer {integ.netlify_token}"})
         out = []
         for d in data or []:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from devpilot.tools import redact
 from devpilot.tools.repo import is_secret_file
 
 BASE = """You are devpilot, a careful senior software engineer working in a terminal.
@@ -97,7 +98,7 @@ def load_notes(root: Path, limit: int = 6000) -> str:
     for name in (".devpilot.md", "AGENTS.md", "CLAUDE.md"):
         p = (root / name).resolve()
         if p.is_file() and root in p.parents and not is_secret_file(p):
-            text = p.read_text(encoding="utf-8", errors="replace")[:limit]
+            text = redact(p.read_text(encoding="utf-8", errors="replace"))[:limit]
             return f"\nProject notes from {name} (follow them):\n{text}\n"
     return ""
 
