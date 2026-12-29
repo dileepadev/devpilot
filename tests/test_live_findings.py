@@ -5,9 +5,12 @@ import json
 import pytest
 from conftest import FakeTransport
 
+from devpilot.approval import Approver
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError, Response, raise_for_status
+from devpilot.tools import ToolError
 from devpilot.tools.deploy import GitHubCITools, VercelTools
+from devpilot.tools.repo import RepoTools
 
 MESSAGE = "chore(deps-dev): Bump typescript from 5.9.3 to 7.1.2 in /web\n\nBumps [typescript](https://example.com).\n"
 
@@ -39,3 +42,44 @@ def test_gemini_wraps_its_errors_in_a_list():
     body = json.dumps([{"error": {"code": 400, "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT"}}])
     with pytest.raises(HttpError, match="^HTTP 400: Please pass a valid API key$"):
         raise_for_status(Response(400, {}, body))
+
+
+CODE = 'def total(items, discount=0):\n    """After a discount."""\n\n    return sum(items) - discount\n\n\nclass A:\n    x = 1\n\n\nclass B:\n    x = 1\n'
+
+
+def edit(repo, ui, old, new):
+    (repo / "cart.py").write_text(CODE)
+    RepoTools(repo, Approver("auto", ui)).edit_file("cart.py", old, new)
+    return (repo / "cart.py").read_text()
+
+
+def test_line_numbers_cannot_be_taken_for_indentation(repo, ui):
+    (repo / "cart.py").write_text(CODE)
+    assert "1|def total" in RepoTools(repo, Approver("deny", ui)).read_file("cart.py")
+
+
+@pytest.mark.parametrize("pad", ["    ", "  ", "\t"])
+def test_an_edit_with_extra_indentation_on_every_line_applies(repo, ui, pad):
+    # What a small model sent, again and again, in a real `devpilot fix`.
+    old = f'{pad}def total(items, discount=0):\n{pad}    """After a discount."""\n\n{pad}    return sum(items) - discount'
+    new = old.replace("- discount", "* (100 - discount) / 100")
+    assert edit(repo, ui, old, new) == CODE.replace("- discount\n", "* (100 - discount) / 100\n")
+
+
+def test_an_edit_with_missing_indentation_applies(repo, ui):
+    out = edit(repo, ui, "return sum(items) - discount", "return sum(items)")
+    assert "    return sum(items)\n" in out
+    out = edit(repo, ui, '"""After a discount."""\n\nreturn sum(items) - discount', '"""New."""\nreturn 1')
+    assert '\n    """New."""\n    return 1\n' in out
+
+
+@pytest.mark.parametrize("old, new", [
+    ("        x = 1", "        x = 2"),  # fits in two places
+    ('  def total(items, discount=0):\n      """After a discount."""\n\n    return sum(items) - discount', "  pass"),  # uneven
+    ("  def total(items, discount=0):", "pass"),  # the new text doesn't have the extra spaces
+    ("def  total(items, discount=0):", "pass"),  # differs inside the line
+])
+def test_an_edit_that_is_unclear_is_still_refused(repo, ui, old, new):
+    with pytest.raises(ToolError):
+        edit(repo, ui, old, new)
+    assert (repo / "cart.py").read_text() == CODE
