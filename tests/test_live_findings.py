@@ -101,7 +101,8 @@ def limited(message, client=OpenAICompatibleClient, headers=None, on_text=None):
 @pytest.mark.parametrize("client", [OpenAICompatibleClient, AnthropicClient])
 @pytest.mark.parametrize("message, seconds", [
     ("Limit per minute exceeded. Please retry in 52.391029341s.", 53.4), ("Please try again in 1m2s.", 63),
-    ("Please try again in 120ms.", 1.12),
+    ("Please try again in 120ms.", 1.12), ("Please try again in 1m 2.5s.", 63.5),
+    ("Try again in 20 seconds.", 21), ("Try again in 1min", 61),
 ])
 def test_waits_as_long_as_the_message_asks(client, message, seconds):
     c, sent, waits, said = limited(message, client)
@@ -113,6 +114,7 @@ def test_waits_as_long_as_the_message_asks(client, message, seconds):
 @pytest.mark.parametrize("on_text", [None, lambda _: None])
 @pytest.mark.parametrize("message, headers", [
     ("Limit per day exceeded. Please retry in 22h23m33.28s.", {}), ("Slow down.", {"retry-after": "3600"}),
+    ("Try again in 6 minutes.", {}),
 ])
 def test_a_daily_limit_stops_at_once_with_the_message(message, headers, on_text):
     c, sent, waits, _ = limited(message, headers=headers, on_text=on_text)

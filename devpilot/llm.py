@@ -90,6 +90,7 @@ class LLMError(Exception):
 _RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
 MAX_WAIT = 90  # seconds. A limit per minute is worth waiting for; one per day is not.
 _UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_SPAN = r"(\d+(?:\.\d+)?) ?(ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)(?![a-z])"
 
 
 def _retry_delay(resp_headers: dict[str, str], body: str, attempt: int) -> float:
@@ -97,10 +98,11 @@ def _retry_delay(resp_headers: dict[str, str], body: str, attempt: int) -> float
     retry_after = resp_headers.get("retry-after", "")
     if retry_after.replace(".", "", 1).isdigit():
         return float(retry_after)
-    said = re.search(r"\b(?:retry|try again) in ((?:\d+(?:\.\d+)?(?:ms|[smhd]))+)", body, re.IGNORECASE)
+    said = re.search(rf"\b(?:retry|try again) in ((?:{_SPAN} ?)+)", body, re.IGNORECASE)
     if said:
-        parts = re.findall(r"([\d.]+)(ms|[smhd])", said.group(1).lower())
-        return sum(float(n) * _UNITS[unit] for n, unit in parts) + 1  # a moment more: just before is refused again
+        parts = re.findall(_SPAN, said.group(1).lower())
+        seconds = sum(float(n) * _UNITS["ms" if unit == "ms" else unit[0]] for n, unit in parts)
+        return seconds + 1  # a moment more: just before is refused again
     return 2 ** attempt
 
 
