@@ -243,7 +243,7 @@ def build_agent(cfg: Config, mode: str, ui: UI, approver: Approver, *, http: Htt
     read_only = mode in READ_ONLY_MODES
     if read_only:
         registry = registry.without_risky()
-    model = model or make_client(cfg, http, on_text=ui.stream_text if stream else None)
+    model = model or make_client(cfg, http, on_text=ui.stream_text if stream else None, on_wait=ui.info)
     prompt = redact(system_prompt(cfg.repo, integrations, read_only), cfg.secrets())
     agent = Agent(model, registry, prompt, ui=ui, max_steps=cfg.max_steps, secrets=cfg.secrets())
     return agent, integrations

@@ -70,6 +70,10 @@ devpilot models                  # the models the chosen provider offers
 
 Providers retire models often. These defaults were checked against each provider's documentation or model list in December 2026; `devpilot models` shows what your key can use today. Pick a model that supports tool calling.
 
+**Free tiers are small.** Each question takes several requests, one for every step. In December 2026, Gemini's free tier allowed 5 requests a minute and 20 a day for the default model; devpilot waits for a limit per minute, and stops with the provider's message at a limit per day. Other models have their own limits, so try `--model gemini:gemini-3.5-flash-lite`. On OpenRouter, `openrouter/auto` needs credits; without them, use `--model openrouter:openrouter/free`.
+
+**Keys in a `.env` file** are not read by devpilot. Load them into your shell first: `set -a; . ./.env; set +a`.
+
 **Local models need a big enough context.** On a computer with little graphics memory, Ollama gives a model only 4,096 tokens by default, which one large file can fill. Start it with more, for example `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`, or set the same variable for the Ollama service.
 
 ### Pick a provider and model

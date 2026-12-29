@@ -8,6 +8,7 @@ from conftest import FakeTransport
 from devpilot.approval import Approver
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError, Response, raise_for_status
+from devpilot.llm import AnthropicClient, LLMError, OpenAICompatibleClient, _model_ids
 from devpilot.tools import ToolError
 from devpilot.tools.deploy import GitHubCITools, VercelTools
 from devpilot.tools.repo import RepoTools
@@ -83,3 +84,43 @@ def test_an_edit_that_is_unclear_is_still_refused(repo, ui, old, new):
     with pytest.raises(ToolError):
         edit(repo, ui, old, new)
     assert (repo / "cart.py").read_text() == CODE
+
+
+def limited(message, client=OpenAICompatibleClient, headers=None, on_text=None):
+    """A client whose first answer is a rate limit, with what it waited for and what it said."""
+    ok = {"choices": [{"message": {"content": "ok"}}], "content": [{"type": "text", "text": "ok"}]}
+    answers = [Response(429, headers or {}, json.dumps([{"error": {"code": 429, "message": message}}])),
+               Response(200, {}, json.dumps(ok))]
+    sent, waits, said = [], [], []
+    c = client("https://llm.example.com/v1", "m", "k" * 20, sleep=waits.append, on_text=on_text,
+               http=HttpClient(lambda r: (sent.append(r), answers[min(len(sent), 2) - 1])[1]))
+    c.on_wait = said.append
+    return c, sent, waits, said
+
+
+@pytest.mark.parametrize("client", [OpenAICompatibleClient, AnthropicClient])
+@pytest.mark.parametrize("message, seconds", [
+    ("Limit per minute exceeded. Please retry in 52.391029341s.", 53.4), ("Please try again in 1m2s.", 63),
+    ("Please try again in 120ms.", 1.12),
+])
+def test_waits_as_long_as_the_message_asks(client, message, seconds):
+    c, sent, waits, said = limited(message, client)
+    assert c.chat([{"role": "user", "content": "hi"}]).content == "ok"
+    assert waits == [pytest.approx(seconds, abs=0.1)] and len(sent) == 2
+    assert bool(said) == (seconds >= 5) and all("Trying again in" in s for s in said)
+
+
+@pytest.mark.parametrize("on_text", [None, lambda _: None])
+@pytest.mark.parametrize("message, headers", [
+    ("Limit per day exceeded. Please retry in 22h23m33.28s.", {}), ("Slow down.", {"retry-after": "3600"}),
+])
+def test_a_daily_limit_stops_at_once_with_the_message(message, headers, on_text):
+    c, sent, waits, _ = limited(message, headers=headers, on_text=on_text)
+    with pytest.raises(LLMError, match=message[:12]):
+        c.chat([{"role": "user", "content": "hi"}])
+    assert len(sent) == 1 and not waits
+
+
+def test_gemini_model_names_match_the_ones_you_choose():
+    assert _model_ids({"data": [{"id": "models/gemini-3.8-flash"}, {"id": "openai/gpt-oss-120b"}]}) == [
+        "gemini-3.8-flash", "openai/gpt-oss-120b"]
