@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError, iter_ndjson, raise_for_status
-from devpilot.tools import Registry, Tool, ToolError
+from devpilot.tools import Registry, Tool, ToolError, redact
 from devpilot.tools.repo import is_secret_file
 
 VERCEL_API = "https://api.vercel.com"
@@ -40,7 +41,15 @@ def _ts(ms: int | float | None) -> str:
 
 def _short(text: Any, n: int = 300) -> str:
     s = str(text or "").strip()
-    return s if len(s) <= n else s[:n] + "…"
+    return s if len(s) <= n else redact(s)[:n] + "…"  # masked before it is cut, which could leave half of a key
+
+
+def _segment(value: Any) -> str:
+    """One part of a URL path. The model names ids, and '../' or '?' in one could reach another endpoint."""
+    text = str(value).strip()
+    if text in ("", ".", ".."):
+        raise ToolError(f"{text!r} is not a valid id or name.")
+    return urllib.parse.quote(text, safe="")
 
 
 # ---------------------------------------------------------------- Vercel
@@ -94,7 +103,7 @@ class VercelTools:
         return "\n".join(rows) or "No deployments found for that filter."
 
     def get_deployment(self, id_or_url: str) -> str:
-        d = self._get(f"/v13/deployments/{id_or_url.replace('https://', '').strip('/')}")
+        d = self._get(f"/v13/deployments/{_segment(id_or_url.replace('https://', '').strip('/'))}")
         meta = d.get("meta") or {}
         fields = {
             "id": d.get("id"), "name": d.get("name"), "url": d.get("url"), "state": d.get("readyState"),
@@ -107,7 +116,7 @@ class VercelTools:
         return "\n".join(f"{k}: {v}" for k, v in fields.items() if v not in (None, "", []))
 
     def build_logs(self, id_or_url: str, limit: int = 200, errors_only: bool = False) -> str:
-        ident = id_or_url.replace("https://", "").strip("/")
+        ident = _segment(id_or_url.replace("https://", "").strip("/"))
         events = self._get(f"/v3/deployments/{ident}/events",
                            {"builds": 1, "direction": "backward", "limit": max(1, min(int(limit), 2000)),
                             "follow": 0})
@@ -135,7 +144,7 @@ class VercelTools:
         params = {"teamId": self.team_id} if self.team_id else None
         try:
             lines = self.http.stream_lines(
-                f"{VERCEL_API}/v1/projects/{project}/deployments/{deployment_id}/runtime-logs",
+                f"{VERCEL_API}/v1/projects/{_segment(project)}/deployments/{_segment(deployment_id)}/runtime-logs",
                 params=params, headers={"Authorization": f"Bearer {self.token}"},
                 max_lines=max(1, min(int(limit), 500)) * (4 if errors_only else 1), timeout=12,
             )
@@ -303,6 +312,8 @@ class GitHubCITools:
         repo = repo or detect_github_repo(self.root)
         if not repo or "/" not in repo:
             raise ToolError("Could not find the GitHub repo from 'git remote'. Pass repo as owner/name.")
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or {".", ".."} & set(repo.split("/")):
+            raise ToolError(f"{repo!r} is not a GitHub repo name. Pass repo as owner/name.")
         return repo
 
     def _headers(self) -> dict[str, str]:
@@ -498,7 +509,7 @@ class NetlifyTools:
         return "\n".join(rows) or "No Netlify sites found."
 
     def deploys(self, site: str | None = None, state: str | None = None, limit: int = 10) -> str:
-        data = self._get(f"/sites/{self._site(site)}/deploys", {"per_page": max(1, min(int(limit), 50))})
+        data = self._get(f"/sites/{_segment(self._site(site))}/deploys", {"per_page": max(1, min(int(limit), 50))})
         rows = []
         for d in data or []:
             if state and d.get("state") != state:
@@ -512,7 +523,7 @@ class NetlifyTools:
         return "\n".join(rows) or "No Netlify deploys found for that filter."
 
     def deploy(self, deploy_id: str) -> str:
-        d = self._get(f"/deploys/{deploy_id}")
+        d = self._get(f"/deploys/{_segment(deploy_id)}")
         summary = d.get("summary") or {}
         messages = [f"  - {m.get('type')}: {m.get('title')} {_short(m.get('description'), 200)}"
                     for m in summary.get("messages") or [] if isinstance(m, dict)]
@@ -585,7 +596,7 @@ class SentryTools:
         return "\n".join(rows) or f"No Sentry issues match '{query}' in the last {period}."
 
     def latest_event(self, issue_id: str, frames: int = 12) -> str:
-        e = self._get(f"/organizations/{self.org}/issues/{issue_id}/events/latest/")
+        e = self._get(f"/organizations/{self.org}/issues/{_segment(issue_id)}/events/latest/")
         out = [f"issue {issue_id}: {_short(e.get('title'), 200)}",
                f"event {e.get('eventID') or e.get('id')} at {e.get('dateCreated')}"]
         tags = {t.get("key"): t.get("value") for t in e.get("tags") or [] if isinstance(t, dict)}

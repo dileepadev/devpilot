@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Callable
 
-from devpilot.ui import UI
+from devpilot.ui import UI, printable
 
 # `git`, then any global options such as `-C path`, `-c key=value` or `--no-pager`, then the subcommand.
 # A separate option value never starts with `-`, so each option parses one way and matching stays fast.
@@ -25,22 +25,42 @@ DANGEROUS_PATTERNS = [
     _GIT + r"push\b",
     _GIT + rf"reset\b{_SAME_COMMAND}\s--hard\b",
     _GIT + rf"clean\b{_SAME_COMMAND}\s(?:-[a-zA-Z]*f|--force\b)",
-    _GIT + rf"checkout\b{_SAME_COMMAND}\s--(?:\s|$)",
-    _GIT + rf"branch\b{_SAME_COMMAND}\s(?:-[a-zA-Z]*D|--delete\b)",
-    r"\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b",
+    _GIT + rf"checkout\b{_SAME_COMMAND}\s(?:--?(?:\s|$)|\.(?:[\s/]|$)|-f\b|--force\b)",
+    _GIT + r"(?:restore|filter-branch|filter-repo|update-ref)\b",
+    _GIT + r"stash\s+(?:drop|clear)\b",
+    _GIT + rf"switch\b{_SAME_COMMAND}\s(?:-f\b|--force\b|--discard-changes\b)",
+    _GIT + rf"(?:branch|tag)\b{_SAME_COMMAND}\s(?:-[a-zA-Z]*D|--delete\b)",
+    r"\b(curl|wget)\b[^|]*\|\s*(?:(ba|z)?sh|python[\d.]*|node|perl|ruby)\b",
+    r"\b(?:ba|z)?sh\b[^;&|]*(?:<\(|\$\(|`)\s*(?:curl|wget)\b",  # bash <(curl ...), sh -c "$(curl ...)"
+    rf"\bfind\b{_SAME_COMMAND}\s-(?:delete\b|exec(?:dir)?\s+rm\b)",
+    r"\bshred\b",
+    r"\btruncate\s+(?:-s|--size)",
     r"\bmkfs\b",
     r"\bdd\s+if=",
-    r"\bchmod\s+-R\b",
-    r"\bchown\s+-R\b",
+    rf"\bchmod\b{_SAME_COMMAND}\s-R\b",
+    rf"\bchown\b{_SAME_COMMAND}\s-R\b",
     r">\s*/dev/sd",
-    rf"\b(vercel|netlify|supabase)\b{_SAME_COMMAND}?(?:\s--(?:prod|target[=\s]+production)\b|\b(?:deploy|promote|rollback)\b|\bdb\s+(?:reset|push)\b)",
-    rf"\bgh\b{_SAME_COMMAND}?\s(?:create|merge|comment|review|close|reopen|edit|delete|upload|api)\b",  # posts to GitHub
+    rf"\b(vercel|netlify|supabase)\b{_SAME_COMMAND}?(?:\s--(?:prod|target[=\s]+production)\b|\b(?:deploy|promote|rollback|remove|env|env:\w+|secrets)\b|\bdb\s+(?:reset|push)\b)",
+    r"(?:^|[;&|]\s*|\bnpx\s+)vercel\s*(?:$|[;&|])",  # vercel on its own deploys
+    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?deploy\b",
+    rf"\b(?:fly|flyctl|railway|firebase|wrangler|heroku)\b{_SAME_COMMAND}?\s(?:deploy|up|destroy|delete)\b",
+    rf"\b(?:terraform|tofu|pulumi)\b{_SAME_COMMAND}?\s(?:apply|destroy|up)\b",
+    rf"\b(?:kubectl|helm)\b{_SAME_COMMAND}?\s(?:apply|delete|install|upgrade|uninstall|rollback)\b",
+    rf"\baws\b{_SAME_COMMAND}?\s(?:rm|rb|delete-[\w-]+|terminate-[\w-]+)\b",
+    r"\bdocker\s+(?:push|system\s+prune|volume\s+(?:rm|prune))\b",
+    r"\bgh\s+(?:auth\s+token|workflow\s+run)\b",
+    rf"\bgh\b{_SAME_COMMAND}?\s(?:create|merge|comment|review|close|reopen|edit|delete|upload|api|set|remove|archive|unarchive|rename|sync|cancel|rerun|enable|disable|lock|ready)\b",  # posts to GitHub
     rf"\b(npm|pnpm|yarn|cargo|poetry|uv)\b{_SAME_COMMAND}\spublish\b",
     r"\btwine\s+upload\b",
-    r"\bdrop\s+(table|database|schema)\b",
+    r"\bdrop\s+(table|database|schema)\b|\bdelete\s+from\b|\btruncate\s+table\b",
+    r"\.git/(?:hooks|config)\b",  # a program that git runs later, without asking
     # Reads or changes a secret file: cat .env, source config/.env.local, but not process.env or .env.example
     r"(?<![\w.$-])\.env(?!\.(?:example|sample|template)\b)(?:rc\b|\.[\w-]+)?(?![\w-])",
-    r"\bid_(?:rsa|ed25519)\b|\.pem\b|(?<![\w-])\.(?:netrc|npmrc|pypirc|git-credentials)\b",
+    r"(?<![\w.$-])(?!(?:process|example|sample|template)\.)[\w-]+\.env(?![\w.(\[-])",  # prod.env, but not process.env
+    r"\bid_(?:rsa|dsa|ecdsa|ed25519)|\.pem\b|(?<![\w-])\.(?:netrc|npmrc|pypirc|git-credentials|pgpass|htpasswd)\b",
+    r"\w\.(?:key|p12|pfx|p8|ppk|jks|keystore|tfvars|tfstate)\b(?!\()",
+    r"\bcredentials\.json\b|\bservice[-_]?account[\w-]*\.json\b|\bclient_secret[\w.-]*\.json\b|\bsecrets\.(?:json|toml|ya?ml)\b",
+    r"\.aws/credentials\b|\.ssh/|\.kube/config\b|\.docker/config\.json\b",
 ]
 
 
@@ -78,6 +98,7 @@ class Approver:
             return False, f"The action was refused because {why}. Rerun interactively to approve it."
 
         err = self.ui.err
+        action, preview = printable(action), printable(preview)  # what is shown must be what runs
         print("", file=err)
         label = self.ui.red("DANGEROUS ") if dangerous else ""
         print(self.ui.bold(f"{label}devpilot wants to {action}"), file=err)

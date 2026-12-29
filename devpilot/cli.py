@@ -136,7 +136,7 @@ def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
     if hidden:
         rng += ["--", *(f":(top,exclude,literal){n}" for n in hidden)]
         label += f" (secret files changed but not shown: {', '.join(hidden)})"
-    diff = _git(cfg, "diff", *rng)
+    diff = redact(_git(cfg, "diff", *rng), cfg.secrets())  # before it is cut, which could leave half of a key
     if not diff.strip() and not hidden:
         return ""
     stat = _git(cfg, "diff", "--stat", *rng)
@@ -165,10 +165,10 @@ def _commit_message(answer: str) -> str:
 def _pr_input(github: GitHubCITools, number: int, repo: str | None, secrets: list[str]) -> str:
     details = github.pull_request(number, repo)
     files = github.pull_files(number, repo)
-    text = f"{details}\n\n## Changes\n{files}"
+    text = redact(f"{details}\n\n## Changes\n{files}", secrets)
     if len(text) > MAX_DIFF_CHARS:
         text = text[:MAX_DIFF_CHARS] + "\n… (cut; use gh_pull_files or read the files for the rest)"
-    return redact(text, secrets)
+    return text
 
 
 REVIEW_FOOTER = "\n\n---\n_Review written by devpilot. A person approved posting it._"
@@ -298,7 +298,7 @@ def _models(cfg: Config, ui: UI, http: HttpClient | None) -> int:
     try:
         names = client.list_models()
     except LLMError as e:
-        ui.error(str(e))
+        ui.error(redact(str(e), cfg.secrets()))
         return 1
     if not names:
         ui.answer(f"{cfg.provider} did not list any models.")
