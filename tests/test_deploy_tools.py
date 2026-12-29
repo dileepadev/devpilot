@@ -139,7 +139,7 @@ def test_github_failed_jobs_reads_log_without_forwarding_token(tmp_path):
     out = GitHubCITools(INTEG, HttpClient(t), tmp_path).failed_jobs(42, repo="me/app")
     assert "Job 'test' failure" in out and "Run pytest" in out and "AssertionError" in out
     assert "lint" not in out
-    log_req = [r for r in t.requests if "logs.example.com" in r.url][0]
+    log_req = [r for r in t.requests if urlsplit(r.url).hostname == "logs.example.com"][0]
     assert "Authorization" not in log_req.headers
     assert [r for r in t.requests if "/jobs/7/logs" in r.url][0].follow_redirects is False
 

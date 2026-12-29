@@ -25,6 +25,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- A wait time written with spaces, such as "try again in 1m 2s", or in words, such as "20 seconds", is read in full (refs #18)
 - Rate limits: devpilot waits as long as the provider asks, also when only the message says so, as with Gemini; says that it is waiting; and stops at once at a limit per day instead of spending more requests; `devpilot models` marks the Gemini model in use (refs #18)
 - `fix` no longer gets stuck on an edit it has right: `read_file` separates line numbers from the code with `|`, and `edit_file` accepts text whose only mistake is the same extra or missing indentation on every line (refs #18)
 - Found by running the deploy tools on real accounts: a deployment or run with a long commit message stays on one line, and an error from Gemini shows its message instead of raw JSON; an empty list of deployments or runs names the filter that may be why; the README says that `--yes` skips the question for routine actions (refs #18)
@@ -42,6 +43,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Changed - Unreleased
 
+- `VERSIONING.md`: the core agent, the deploy doctor and the polish phase ship together in `v0.1.0`; `v1.0.0` comes when the commands are declared stable (refs #11, #16)
 - Default models are ones that providers still offer: Gemini, OpenAI, Anthropic, Groq, DeepSeek, Together, Fireworks, xAI and Cerebras had retired or replaced theirs; the GitHub Models provider is gone, because GitHub shut the service down in July 2026 (refs #18)
 - Tests and CodeQL run on pushes to `dev` as well as `main`, and Dependabot opens its updates against `dev` (refs #27)
 - CI runs markdownlint on every Markdown file with the repo config (refs #17)
