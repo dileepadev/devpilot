@@ -24,7 +24,7 @@ def test_list_files_respects_gitignore(repo, ui):
 
 def test_read_file_with_line_numbers_and_range(repo, ui):
     out = tools(repo, ui).read_file("app/mathx.py", start_line=2, end_line=2)
-    assert "    2  " in out and "return a - b" in out
+    assert "2|" in out and "return a - b" in out
     assert "def add" not in out
 
 

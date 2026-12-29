@@ -104,6 +104,31 @@ def _write_text(p: Path, text: str, newline: str) -> None:
     p.write_bytes(text.encode("utf-8"))
 
 
+def _match_indentation(text: str, old: str, new: str) -> tuple[str, str] | None:
+    """old and new with the file's indentation, when only that is wrong and by the same amount on every line.
+
+    Models often add or drop leading spaces when they copy code. Returns None unless exactly one place fits.
+    """
+    lines, wanted, changed = text.split("\n"), old.strip("\n").split("\n"), new.strip("\n").split("\n")
+    indent = lambda line: line[:len(line) - len(line.lstrip())]  # noqa: E731
+    found = []
+    for i in range(len(lines) - len(wanted) + 1):
+        window = lines[i:i + len(wanted)]
+        if any(a.strip() != b.strip() for a, b in zip(window, wanted)):
+            continue
+        pairs = {(indent(a), indent(b)) for a, b in zip(window, wanted) if a.strip()}
+        extra = {b[:len(b) - len(a)] if b.endswith(a) else None for a, b in pairs}
+        lost = {a[:len(a) - len(b)] if a.endswith(b) else None for a, b in pairs}
+        if len(extra) == 1 and None not in extra:
+            cut = extra.pop()
+            if all(line.startswith(cut) for line in changed if line.strip()):
+                found.append((window, [line[len(cut):] if line.strip() else line for line in changed]))
+        elif len(lost) == 1 and None not in lost:
+            add = lost.pop()
+            found.append((window, [add + line if line.strip() else line for line in changed]))
+    return ("\n".join(found[0][0]), "\n".join(found[0][1])) if len(found) == 1 else None
+
+
 class RepoTools:
     def __init__(self, root: Path, approver: Approver, test_command: str | None = None,
                  command_timeout: int = 180, secret_env: list[str] | None = None):
@@ -205,7 +230,7 @@ class RepoTools:
         start = max(1, int(start_line))
         end = min(len(lines), int(end_line) if end_line else start + MAX_READ_LINES - 1)
         end = min(end, start + MAX_READ_LINES - 1)
-        body = "\n".join(f"{i:>5}  {lines[i - 1]}" for i in range(start, end + 1))
+        body = "\n".join(f"{i}|{lines[i - 1]}" for i in range(start, end + 1))
         more = f"\n… file has {len(lines)} lines; read more with start_line={end + 1}" if end < len(lines) else ""
         return f"{self.rel(p)} (lines {start}-{end} of {len(lines)})\n{body}{more}"
 
@@ -439,9 +464,12 @@ class RepoTools:
         before, newline = _read_text(p)
         if newline == "\r\n":
             old_text, new_text = old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n")
+        if old_text.strip() and old_text not in before:
+            old_text, new_text = _match_indentation(before, old_text, new_text) or (old_text, new_text)
         count = before.count(old_text)
         if not old_text or count == 0:
-            raise ToolError("old_text was not found. Read the file again and copy the exact text, including spaces.")
+            raise ToolError("old_text was not found. Read the file again and copy the exact text, including spaces, "
+                            "without the line numbers and the | after them.")
         if count > 1 and not replace_all:
             raise ToolError(f"old_text appears {count} times. Add surrounding lines so it is unique, or set replace_all.")
         after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
@@ -502,7 +530,7 @@ class RepoTools:
                                "max_depth": {**I, "description": "How deep to go. Default 4."},
                                "pattern": {**S, "description": "Optional glob such as '*.ts' or 'src/**/*.py'."}}),
                           self.list_files))
-        registry.add(Tool("read_file", f"Read a text file with line numbers, up to {MAX_READ_LINES} lines per call.",
+        registry.add(Tool("read_file", f"Read a text file, up to {MAX_READ_LINES} lines per call. Each line starts with its number and |, which are not part of the file.",
                           obj({"path": S, "start_line": I, "end_line": I}, ["path"]), self.read_file))
         registry.add(Tool("search_code", "Search file contents with a regular expression (ripgrep). Returns path:line:text.",
                           obj({"pattern": S, "path": S, "glob": {**S, "description": "Limit to files like '*.py'"},
