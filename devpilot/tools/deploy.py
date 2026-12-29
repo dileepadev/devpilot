@@ -44,6 +44,11 @@ def _short(text: Any, n: int = 300) -> str:
     return s if len(s) <= n else redact(s)[:n] + "…"  # masked before it is cut, which could leave half of a key
 
 
+def _subject(message: Any, n: int = 80) -> str:
+    """The first line of a commit message, so that each deployment or run stays on one line."""
+    return _short(str(message or "").strip().partition("\n")[0], n)
+
+
 def _segment(value: Any) -> str:
     """One part of a URL path. The model names ids, and '../' or '?' in one could reach another endpoint."""
     text = str(value).strip()
@@ -97,7 +102,7 @@ class VercelTools:
             rows.append(
                 f"- {d.get('uid')} | {d.get('state') or d.get('readyState')} | {d.get('target') or 'preview'} | "
                 f"{_ts(d.get('created') or d.get('createdAt'))} | {d.get('name')} | https://{d.get('url')}"
-                + (f" | commit {sha} \"{_short(commit, 80)}\"" if commit or sha else "")
+                + (f" | commit {sha} \"{_subject(commit)}\"" if commit or sha else "")
                 + (f" | branch {meta.get('githubCommitRef')}" if meta.get("githubCommitRef") else "")
             )
         return "\n".join(rows) or "No deployments found for that filter."
@@ -334,7 +339,7 @@ class GitHubCITools:
         rows = [
             f"- run {x.get('id')} | {x.get('name')} | {x.get('status')}/{x.get('conclusion')} | "
             f"{x.get('head_branch')} @ {(x.get('head_sha') or '')[:7]} | {x.get('created_at')} | "
-            f"{_short((x.get('head_commit') or {}).get('message', ''), 80)}"
+            f"{_subject((x.get('head_commit') or {}).get('message'))}"
             for x in data.get("workflow_runs", [])
         ]
         return "\n".join(rows) or "No workflow runs found."
@@ -517,7 +522,7 @@ class NetlifyTools:
             rows.append(
                 f"- {d.get('id')} | {d.get('state')} | {d.get('context') or ''} | {d.get('created_at')} | "
                 f"branch {d.get('branch') or 'n/a'} @ {(d.get('commit_ref') or '')[:7]}"
-                + (f" | \"{_short(d.get('title'), 80)}\"" if d.get("title") else "")
+                + (f" | \"{_subject(d.get('title'))}\"" if d.get("title") else "")
                 + (f" | error: {_short(d.get('error_message'), 200)}" if d.get("error_message") else "")
             )
         return "\n".join(rows) or "No Netlify deploys found for that filter."
