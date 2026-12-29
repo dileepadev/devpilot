@@ -25,6 +25,7 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ### Fixed - Unreleased
 
+- Found by running the deploy tools on real accounts: a deployment or run with a long commit message stays on one line, and an error from Gemini shows its message instead of raw JSON; an empty list of deployments or runs names the filter that may be why; the README says that `--yes` skips the question for routine actions (refs #18)
 - Security review before v0.1.0 (refs #9): the `git` tool can no longer change remotes or create branches (`remote -v add`, `--no-list`); file tools stay out of `.git`; approval prompts and answers show control characters instead of obeying them; ids in the deploy tools can't reach another API endpoint; output is masked before it is cut; and more secret files and dangerous commands are recognized
 - Supabase logs work again: they come from the Management API's `logs` endpoint, because Supabase removed `logs.all` in September 2026, and Postgres errors are found by their severity as well as their words; Vercel projects and deployments use the versions Vercel documents today (refs #18)
 - Tool calls work with models that need their own fields sent back (Gemini's thought signatures, DeepSeek's `reasoning_content`, OpenRouter's `reasoning_details`) and with OpenAI models that take tools only without reasoning; a local model gets 15 minutes for an answer instead of 2; and `search_code` says when the `glob` may be why nothing matched (refs #18)

@@ -1,6 +1,6 @@
 # devpilot
 
-A software engineering agent for your terminal. It works in your repository, and asks before it changes a file or runs a command.
+A software engineering agent for your terminal. It works in your repository and, by default, asks before it changes a file or runs a command.
 
 ![devpilot fix in a terminal: it asks to run the failing tests, finds the bug, shows a one-line diff to approve, and runs the tests again, which pass](docs/assets/devpilot-fix.png)
 
@@ -19,7 +19,7 @@ It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI,
 
 What it never does without asking you first:
 
-- edit or create a file, run your tests or run any other command
+- edit or create a file, run your tests or run any other command, unless you pass `--yes`
 - run a command on its dangerous list (`rm -rf`, `git push`, `sudo`, deploys, reading `.env` and similar), even with `--yes`
 - post anything to GitHub, even with `--yes`
 - change a deployment: every deploy tool only reads, so it never redeploys, rolls back or changes settings
