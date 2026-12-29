@@ -36,6 +36,8 @@ devpilot --help
 devpilot --version
 ```
 
+Or install it without a clone: `pipx install git+https://github.com/dileepadev/devpilot.git`.
+
 You need Python 3.10 or newer and `git`. Every command takes `--help`.
 
 ## Choose a model
