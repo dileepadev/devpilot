@@ -44,8 +44,8 @@ def test_git_options_cannot_hide_a_change(repo, ui, args):
 
 @pytest.mark.parametrize("args", ["remote", "remote -v", "remote show -n origin", "remote get-url origin"])
 def test_git_remote_can_still_be_read(repo, ui, args):
-    git(repo, "remote", "add", "origin", "https://example.com/a/b.git")
-    assert "origin" in tools(repo, ui).git(args) or "example.com" in tools(repo, ui).git(args)
+    git(repo, "remote", "add", "origin", "../origin.git")
+    assert "origin" in tools(repo, ui).git(args)
 
 
 # ---- git's own files
