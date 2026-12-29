@@ -20,7 +20,7 @@ from pathlib import Path
 
 from devpilot.approval import Approver, is_dangerous
 from devpilot.config import SECRET_ENV_VARS
-from devpilot.tools import Registry, Tool, ToolError
+from devpilot.tools import Registry, Tool, ToolError, redact
 
 IGNORED_DIRS = {
     ".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
@@ -31,19 +31,22 @@ IGNORED_DIRS = {
 SECRET_FILE_PATTERNS = [
     ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore",
     "credentials.json", "service-account*.json", ".npmrc", ".pypirc", ".netrc",
-    ".git-credentials",
+    ".git-credentials", "*.env", "id_dsa*", "id_ecdsa*", "*.jks", "*.ppk", "*.p8", "*.tfvars", "*.tfstate",
+    "*.tfstate.backup", "secrets.json", "secrets.toml", "secrets.yml", "secrets.yaml", "service_account*.json",
+    "serviceaccount*.json", "client_secret*.json", "*-adminsdk-*.json", ".htpasswd", ".pgpass", ".dockercfg",
 ]
-SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template"}
+SECRET_FILE_ALLOW = {".env.example", ".env.sample", ".env.template", "example.env", "sample.env", "template.env"}
 
 GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "branch", "ls-files", "rev-parse", "shortlog",
                  "describe", "remote", "tag", "grep"}
 # Options that make a read-only git command write a file (--output), run a program
 # (--open-files-in-pager, --ext-diff), or read files outside the repository or that git ignores, such as .env.
 # The last four would hide which file a line comes from, and so a secret file from _check_git_output.
+# --no-list would undo the --list that keeps branch and tag from creating one.
 # Git accepts any unique prefix of a long option, so prefixes are refused too.
 GIT_UNSAFE_OPTIONS = ("--output", "--open-files-in-pager", "--ext-diff", "--no-index", "--untracked",
                       "--no-exclude-standard", "--contents", "--ignore-revs-file",
-                      "--check", "--line-prefix", "--no-name-only", "--no-files-with-matches")
+                      "--check", "--no-list", "--line-prefix", "--no-name-only", "--no-files-with-matches")
 # Short forms: grep -O runs a program, grep -f and blame -S read a file.
 GIT_UNSAFE_SHORT = {"grep": "Of", "blame": "S"}
 GIT_SHORT_WITH_VALUE = "eABCmL"  # the rest of the argument is the option's value
@@ -115,6 +118,9 @@ class RepoTools:
         p = (self.root / (path or ".")).resolve()
         if p != self.root and self.root not in p.parents:
             raise ToolError(f"'{path}' is outside the repository; only files under {self.root} are allowed.")
+        # Git runs programs named in .git/config and .git/hooks, and the config can hold a token.
+        if ".git" in (part.lower() for part in p.relative_to(self.root).parts):
+            raise ToolError(f"'{path}' is part of git's own files, which devpilot does not read or change. Use the git tool.")
         return p
 
     def rel(self, p: Path) -> str:
@@ -210,7 +216,7 @@ class RepoTools:
             raise ToolError(f"{path} looks like a secrets file, so devpilot does not search it.")
         max_results = max(1, min(int(max_results), 300))
         if shutil.which("rg"):
-            args = ["rg", "--line-number", "--no-heading", "--color=never", "--max-columns=300",
+            args = ["rg", "--no-config", "--line-number", "--no-heading", "--color=never", "--max-columns=300",
                     "--max-count=20"]
             if ignore_case:
                 args.append("-i")
@@ -244,7 +250,7 @@ class RepoTools:
                         continue
                     for n, line in enumerate(text.splitlines(), 1):
                         if rx.search(line):
-                            hits.append(f"{self.rel(fp)}:{n}:{line[:300]}")
+                            hits.append(f"{self.rel(fp)}:{n}:{redact(line)[:300]}")
                 if len(hits) > max_results * 3:
                     break
         if not hits:
@@ -260,7 +266,8 @@ class RepoTools:
         if parts[0] not in GIT_READ_ONLY:
             raise ToolError(f"git {parts[0]} is not allowed here. Read-only subcommands: {', '.join(sorted(GIT_READ_ONLY))}. "
                             "Use run_command for anything else (it asks the user first).")
-        if parts[0] == "remote" and len(parts) > 1 and parts[1] not in {"-v", "show", "get-url"}:
+        # After any options: 'remote -v add' adds a remote too
+        if parts[0] == "remote" and next((a for a in parts[1:] if not a.startswith("-")), "show") not in {"show", "get-url"}:
             raise ToolError("only 'git remote -v', 'show' and 'get-url' are allowed")
         if parts[0] in {"branch", "tag"} and any(a.startswith("-d") or a.startswith("-D") or a in {"-m", "-M", "--delete"} for a in parts[1:]):
             raise ToolError(f"changing {parts[0]}es is not allowed here")
@@ -419,7 +426,9 @@ class RepoTools:
     def _preview_diff(self, rel: str, before: str, after: str) -> str:
         diff = difflib.unified_diff(before.splitlines(), after.splitlines(), f"a/{rel}", f"b/{rel}", lineterm="")
         text = "\n".join(diff)
-        return text if len(text) < 8000 else text[:8000] + "\n… (diff cut for display)"
+        if len(text) < 8000:
+            return text
+        return text[:8000] + f"\n… ({text[8000:].count(chr(10)) + 1} more lines of this diff are not shown)"
 
     def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
         p = self.resolve(path)
@@ -468,6 +477,8 @@ class RepoTools:
         cmd = self.detect_test_command()
         if not cmd:
             raise ToolError("No test command found. Set DEVPILOT_TEST_CMD, or use run_command.")
+        if target and target.startswith("-"):
+            raise ToolError("target must be a test file or test id, not an option. Use run_command for options.")
         if target:
             cmd = f"{cmd} {shlex.quote(target)}"
         ok, reason = self.approver.confirm("run_tests", f"run the tests: {cmd}")

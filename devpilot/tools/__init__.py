@@ -46,7 +46,11 @@ class Registry:
     def without_risky(self) -> "Registry":
         return Registry({n: t for n, t in self.tools.items() if not t.risky})
 
-    def run(self, name: str, arguments: dict[str, Any]) -> str:
+    def run(self, name: str, arguments: dict[str, Any], secrets: list[str] | None = None) -> str:
+        """A tool's result, masked and then cut to size: cutting first could leave half of a key, which no longer matches."""
+        return truncate(redact(self._call(name, arguments), secrets))
+
+    def _call(self, name: str, arguments: dict[str, Any]) -> str:
         tool = self.tools.get(name)
         if tool is None:
             return f"Error: there is no tool named '{name}'. Available tools: {', '.join(self.names())}."
@@ -58,7 +62,7 @@ class Registry:
             return f"Error: {e}"
         except Exception as e:  # noqa: BLE001 - the model should see any failure
             return f"Error: {name} failed with {type(e).__name__}: {e}"
-        return truncate(result if isinstance(result, str) else json.dumps(result, indent=2, default=str))
+        return result if isinstance(result, str) else json.dumps(result, indent=2, default=str)
 
 
 def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -88,6 +92,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [(re.compile(p), r) for p,
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[a-z]-[A-Za-z0-9\-]{10,}|\bnpm_[A-Za-z0-9]{36}", "[REDACTED]"),
     (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED]"),  # JWTs
     (r"(?i)(bearer\s+)[A-Za-z0-9._\-]{16,}", r"\1[REDACTED]"),
+    (r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?(?:basic|token)\s+)[^\s'\"]{8,}", r"\1[REDACTED]"),
     # The password in a URL: postgres://user:password@host
     (r"(://[^\s:/@'\"]*:)(?!\$[{(]|[<{])[^\s@/'\"]+(?=@)", r"\1[REDACTED]"),
     # password = value, token: value

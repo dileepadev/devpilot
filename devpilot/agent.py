@@ -45,9 +45,11 @@ class Agent:
     def run(self, user_input: str) -> RunResult:
         try:
             return self._run(user_input)
-        except (KeyboardInterrupt, LLMError):
+        except (KeyboardInterrupt, LLMError) as e:
             self.ui.end_stream()
             self._answer_open_calls()
+            if isinstance(e, LLMError):  # a provider can repeat the key it was sent
+                raise LLMError(redact(str(e), self.secrets)) from e
             raise
 
     def _answer_open_calls(self) -> None:
@@ -103,7 +105,6 @@ class Agent:
             self.ui.tool_call(call.name, "(bad arguments)")
             return f"Error: the arguments were not valid JSON ({e}). Send a JSON object."
         self.ui.tool_call(call.name, _summarize_args(args))
-        result = self.registry.run(call.name, args)
-        result = redact(result, self.secrets)
+        result = self.registry.run(call.name, args, self.secrets)
         self.ui.tool_result(result)
         return result

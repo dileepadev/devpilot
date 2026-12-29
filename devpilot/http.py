@@ -229,6 +229,8 @@ def raise_for_status(resp: Response) -> None:
         message = resp.text[:500]
         try:
             data = json.loads(resp.text)
+            if isinstance(data, list) and len(data) == 1:
+                data = data[0]  # Gemini wraps its errors in a list
             if isinstance(data, dict):
                 err = data.get("error") or data.get("message") or data
                 if isinstance(err, dict):
