@@ -9,13 +9,15 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError, iter_ndjson, raise_for_status
-from devpilot.tools import Registry, Tool, ToolError
+from devpilot.tools import Registry, Tool, ToolError, redact
+from devpilot.tools.repo import is_secret_file
 
 VERCEL_API = "https://api.vercel.com"
 SUPABASE_API = "https://api.supabase.com"
@@ -39,7 +41,26 @@ def _ts(ms: int | float | None) -> str:
 
 def _short(text: Any, n: int = 300) -> str:
     s = str(text or "").strip()
-    return s if len(s) <= n else s[:n] + "…"
+    return s if len(s) <= n else redact(s)[:n] + "…"  # masked before it is cut, which could leave half of a key
+
+
+def _subject(message: Any, n: int = 80) -> str:
+    """The first line of a commit message, so that each deployment or run stays on one line."""
+    return _short(str(message or "").strip().partition("\n")[0], n)
+
+
+def _nothing(what: str, **filters: Any) -> str:
+    """An empty result that names its filters, so that it is not taken for "nothing is wrong"."""
+    used = ", ".join(f"{k} {v}" for k, v in filters.items() if v)
+    return f"No {what} found" + (f" with {used}. There can be others: try again without that filter." if used else ".")
+
+
+def _segment(value: Any) -> str:
+    """One part of a URL path. The model names ids, and '../' or '?' in one could reach another endpoint."""
+    text = str(value).strip()
+    if text in ("", ".", ".."):
+        raise ToolError(f"{text!r} is not a valid id or name.")
+    return urllib.parse.quote(text, safe="")
 
 
 # ---------------------------------------------------------------- Vercel
@@ -63,9 +84,9 @@ class VercelTools:
             raise ToolError(f"Vercel API error {e.status}: {e}{hint}") from e
 
     def list_projects(self, limit: int = 20) -> str:
-        data = self._get("/v9/projects", {"limit": min(int(limit), 100)})
-        rows = [f"- {p.get('name')} (id {p.get('id')}, framework {p.get('framework') or 'n/a'})"
-                for p in data.get("projects", [])]
+        data = self._get("/v10/projects", {"limit": min(int(limit), 100)})
+        projects = data if isinstance(data, list) else data.get("projects", [])  # the API documents both shapes
+        rows = [f"- {p.get('name')} (id {p.get('id')}, framework {p.get('framework') or 'n/a'})" for p in projects]
         return "\n".join(rows) or "No projects found."
 
     def list_deployments(self, project: str | None = None, state: str | None = None, target: str | None = None,
@@ -78,7 +99,7 @@ class VercelTools:
             params["state"] = state.upper()
         if target:
             params["target"] = target
-        data = self._get("/v6/deployments", params)
+        data = self._get("/v7/deployments", params)
         rows = []
         for d in data.get("deployments", []):
             meta = d.get("meta") or {}
@@ -87,13 +108,13 @@ class VercelTools:
             rows.append(
                 f"- {d.get('uid')} | {d.get('state') or d.get('readyState')} | {d.get('target') or 'preview'} | "
                 f"{_ts(d.get('created') or d.get('createdAt'))} | {d.get('name')} | https://{d.get('url')}"
-                + (f" | commit {sha} \"{_short(commit, 80)}\"" if commit or sha else "")
+                + (f" | commit {sha} \"{_subject(commit)}\"" if commit or sha else "")
                 + (f" | branch {meta.get('githubCommitRef')}" if meta.get("githubCommitRef") else "")
             )
-        return "\n".join(rows) or "No deployments found for that filter."
+        return "\n".join(rows) or _nothing("deployments", project=project, state=state, target=target)
 
     def get_deployment(self, id_or_url: str) -> str:
-        d = self._get(f"/v13/deployments/{id_or_url.replace('https://', '').strip('/')}")
+        d = self._get(f"/v13/deployments/{_segment(id_or_url.replace('https://', '').strip('/'))}")
         meta = d.get("meta") or {}
         fields = {
             "id": d.get("id"), "name": d.get("name"), "url": d.get("url"), "state": d.get("readyState"),
@@ -106,7 +127,7 @@ class VercelTools:
         return "\n".join(f"{k}: {v}" for k, v in fields.items() if v not in (None, "", []))
 
     def build_logs(self, id_or_url: str, limit: int = 200, errors_only: bool = False) -> str:
-        ident = id_or_url.replace("https://", "").strip("/")
+        ident = _segment(id_or_url.replace("https://", "").strip("/"))
         events = self._get(f"/v3/deployments/{ident}/events",
                            {"builds": 1, "direction": "backward", "limit": max(1, min(int(limit), 2000)),
                             "follow": 0})
@@ -134,7 +155,7 @@ class VercelTools:
         params = {"teamId": self.team_id} if self.team_id else None
         try:
             lines = self.http.stream_lines(
-                f"{VERCEL_API}/v1/projects/{project}/deployments/{deployment_id}/runtime-logs",
+                f"{VERCEL_API}/v1/projects/{_segment(project)}/deployments/{_segment(deployment_id)}/runtime-logs",
                 params=params, headers={"Authorization": f"Bearer {self.token}"},
                 max_lines=max(1, min(int(limit), 500)) * (4 if errors_only else 1), timeout=12,
             )
@@ -201,7 +222,7 @@ class SupabaseTools:
         for svc in data or []:
             info = svc.get("info") or {}
             extra = f" ({_short(svc.get('error'), 200)})" if svc.get("error") else ""
-            rows.append(f"- {svc.get('name')}: {svc.get('status')}{' healthy' if svc.get('healthy') else ''}"
+            rows.append(f"- {svc.get('name')}: {svc.get('status')}"
                         f"{' ' + str(info.get('version')) if info.get('version') else ''}{extra}")
         project = self._get(f"/v1/projects/{self.ref}")
         head = f"Project {project.get('name')} ({self.ref}) status: {project.get('status')}, region {project.get('region')}"
@@ -210,7 +231,7 @@ class SupabaseTools:
     def _query(self, sql: str, minutes: int) -> list[dict]:
         end = self._now()
         start = end - timedelta(minutes=max(1, min(int(minutes), 1440)))
-        data = self._get(f"/v1/projects/{self.ref}/analytics/endpoints/logs.all", {
+        data = self._get(f"/v1/projects/{self.ref}/analytics/endpoints/logs", {
             "sql": sql, "iso_timestamp_start": start.isoformat().replace("+00:00", "Z"),
             "iso_timestamp_end": end.isoformat().replace("+00:00", "Z"),
         })
@@ -220,26 +241,21 @@ class SupabaseTools:
         return (data or {}).get("result") or []
 
     @staticmethod
-    def build_sql(source: str, errors_only: bool, search: str | None, limit: int, legacy: bool = False) -> str:
+    def build_sql(source: str, errors_only: bool, search: str | None, limit: int) -> str:
         if source not in SUPABASE_SOURCES:
             raise ToolError(f"unknown source '{source}'. Use one of: {', '.join(SUPABASE_SOURCES)}")
         limit = max(1, min(int(limit), 200))
         conds: list[str] = []
         esc = (search or "").replace("\\", "\\\\").replace("'", "\\'")
-        if legacy:  # older projects (BigQuery engine): one table per source
-            if errors_only:
-                conds.append("regexp_contains(event_message, '(?i)error|fatal|panic|exception|failed|denied')")
-            if esc:
-                pat = re.escape(search or "").replace("\\", "\\\\").replace("'", "\\'")
-                conds.append(f"regexp_contains(event_message, '(?i){pat}')")
-            where = f" where {' and '.join(conds)}" if conds else ""
-            return f"select id, timestamp, event_message from {source}{where} order by timestamp desc limit {limit}"
         conds.append(f"source = '{source}'")
         if errors_only:
             if source in ("edge_logs", "function_edge_logs"):
                 conds.append("toInt32OrZero(log_attributes['response.status_code']) >= 400")
             else:
-                conds.append("match(event_message, '(?i)error|fatal|panic|exception|failed|denied')")
+                words = "match(event_message, '(?i)error|fatal|panic|exception|failed|denied')"
+                if source == "postgres_logs":  # "relation x does not exist" is an error only by its severity
+                    words = f"({words} or log_attributes['parsed.error_severity'] in ('ERROR', 'FATAL', 'PANIC'))"
+                conds.append(words)
         if esc:
             conds.append(f"positionCaseInsensitive(event_message, '{esc}') > 0")
         extra = ", log_attributes['response.status_code'] as status, log_attributes['request.path'] as path" \
@@ -249,13 +265,7 @@ class SupabaseTools:
 
     def logs(self, source: str = "postgres_logs", errors_only: bool = True, minutes: int = 60,
              search: str | None = None, limit: int = 50) -> str:
-        try:
-            rows = self._query(self.build_sql(source, errors_only, search, limit), minutes)
-        except ToolError as first:
-            try:  # projects still on the legacy log engine
-                rows = self._query(self.build_sql(source, errors_only, search, limit, legacy=True), minutes)
-            except ToolError:
-                raise first
+        rows = self._query(self.build_sql(source, errors_only, search, limit), minutes)
         if not rows:
             return f"No {'error ' if errors_only else ''}lines in {source} in the last {minutes} minutes."
         out = []
@@ -288,7 +298,7 @@ class SupabaseTools:
                                "minutes": {**I, "description": "Look-back window, max 1440"},
                                "search": {**S, "description": "Optional text to look for"}, "limit": I}),
                           self.logs, group="deploy"))
-        registry.add(Tool("supabase_logs_sql", "Run a custom read-only SQL query against Supabase logs (ClickHouse: table 'logs' with columns timestamp, source, event_message, log_attributes).",
+        registry.add(Tool("supabase_logs_sql", "Run a custom read-only SQL query against Supabase logs (ClickHouse: table 'logs' with columns id, timestamp, source, severity_text, event_message and the map log_attributes). Name the columns: select * and count(*) are refused.",
                           obj({"sql": S, "minutes": I}, ["sql"]), self.logs_sql, group="deploy"))
 
 
@@ -299,7 +309,7 @@ def detect_github_repo(root: Path) -> str | None:
                              timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.search(r"github\.com[:/]([^/]+)/([^/.]+?)(?:\.git)?$", url)
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url)  # names can have dots: next.js
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
@@ -313,6 +323,8 @@ class GitHubCITools:
         repo = repo or detect_github_repo(self.root)
         if not repo or "/" not in repo:
             raise ToolError("Could not find the GitHub repo from 'git remote'. Pass repo as owner/name.")
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or {".", ".."} & set(repo.split("/")):
+            raise ToolError(f"{repo!r} is not a GitHub repo name. Pass repo as owner/name.")
         return repo
 
     def _headers(self) -> dict[str, str]:
@@ -333,10 +345,10 @@ class GitHubCITools:
         rows = [
             f"- run {x.get('id')} | {x.get('name')} | {x.get('status')}/{x.get('conclusion')} | "
             f"{x.get('head_branch')} @ {(x.get('head_sha') or '')[:7]} | {x.get('created_at')} | "
-            f"{_short((x.get('head_commit') or {}).get('message', ''), 80)}"
+            f"{_subject((x.get('head_commit') or {}).get('message'))}"
             for x in data.get("workflow_runs", [])
         ]
-        return "\n".join(rows) or "No workflow runs found."
+        return "\n".join(rows) or _nothing("workflow runs", branch=branch, status=status)
 
     def failed_jobs(self, run_id: int, repo: str | None = None, log_lines: int = 80) -> str:
         r = self._repo(repo)
@@ -428,6 +440,9 @@ class GitHubCITools:
         parts += [f"- {f.get('filename')} ({f.get('status')}, +{f.get('additions')} -{f.get('deletions')})" for f in files]
         for f in files:
             patch = f.get("patch")
+            if is_secret_file(Path(f.get("filename") or "")):
+                parts.append(f"\n## {f.get('filename')}\n(not shown: it looks like a secrets file)")
+                continue
             if not patch:
                 parts.append(f"\n## {f.get('filename')}\n(no text diff: binary, renamed only, or too large)")
                 continue
@@ -505,7 +520,7 @@ class NetlifyTools:
         return "\n".join(rows) or "No Netlify sites found."
 
     def deploys(self, site: str | None = None, state: str | None = None, limit: int = 10) -> str:
-        data = self._get(f"/sites/{self._site(site)}/deploys", {"per_page": max(1, min(int(limit), 50))})
+        data = self._get(f"/sites/{_segment(self._site(site))}/deploys", {"per_page": max(1, min(int(limit), 50))})
         rows = []
         for d in data or []:
             if state and d.get("state") != state:
@@ -513,13 +528,13 @@ class NetlifyTools:
             rows.append(
                 f"- {d.get('id')} | {d.get('state')} | {d.get('context') or ''} | {d.get('created_at')} | "
                 f"branch {d.get('branch') or 'n/a'} @ {(d.get('commit_ref') or '')[:7]}"
-                + (f" | \"{_short(d.get('title'), 80)}\"" if d.get("title") else "")
+                + (f" | \"{_subject(d.get('title'))}\"" if d.get("title") else "")
                 + (f" | error: {_short(d.get('error_message'), 200)}" if d.get("error_message") else "")
             )
-        return "\n".join(rows) or "No Netlify deploys found for that filter."
+        return "\n".join(rows) or _nothing("Netlify deploys", state=state)
 
     def deploy(self, deploy_id: str) -> str:
-        d = self._get(f"/deploys/{deploy_id}")
+        d = self._get(f"/deploys/{_segment(deploy_id)}")
         summary = d.get("summary") or {}
         messages = [f"  - {m.get('type')}: {m.get('title')} {_short(m.get('description'), 200)}"
                     for m in summary.get("messages") or [] if isinstance(m, dict)]
@@ -580,9 +595,9 @@ class SentryTools:
         project = project or self.project
         params = {"query": query, "statsPeriod": period, "sort": sort, "limit": max(1, min(int(limit), 50))}
         if project:
-            data = self._get(f"/projects/{self.org}/{project}/issues/", params)
-        else:
-            data = self._get(f"/organizations/{self.org}/issues/", params)
+            params["project"] = project
+        # Not /projects/{org}/{project}/issues/: it is deprecated and accepts only 24h and 14d.
+        data = self._get(f"/organizations/{self.org}/issues/", params)
         rows = [
             f"- {x.get('id')} {x.get('shortId') or ''} | {x.get('level')} | {_short(x.get('title'), 120)} | "
             f"in {x.get('culprit') or 'n/a'} | {x.get('count')} events, {x.get('userCount')} users | "
@@ -592,7 +607,7 @@ class SentryTools:
         return "\n".join(rows) or f"No Sentry issues match '{query}' in the last {period}."
 
     def latest_event(self, issue_id: str, frames: int = 12) -> str:
-        e = self._get(f"/organizations/{self.org}/issues/{issue_id}/events/latest/")
+        e = self._get(f"/organizations/{self.org}/issues/{_segment(issue_id)}/events/latest/")
         out = [f"issue {issue_id}: {_short(e.get('title'), 200)}",
                f"event {e.get('eventID') or e.get('id')} at {e.get('dateCreated')}"]
         tags = {t.get("key"): t.get("value") for t in e.get("tags") or [] if isinstance(t, dict)}

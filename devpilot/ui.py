@@ -3,8 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import TextIO
+
+# Characters that move the cursor, erase text or reorder it. They could make an approval prompt show something
+# other than what runs, or reach the clipboard or window title.
+_CONTROL = r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+_OWN_COLOURS = r"(?!\x1b\[(?:0|1|2|31|32|33|36)m)"
+
+
+def printable(text: str, keep_colours: bool = False) -> str:
+    """Text with its control characters spelled out, such as \\x1b, so the terminal shows them instead of obeying them."""
+    pattern = (_OWN_COLOURS if keep_colours else "") + _CONTROL
+    return re.sub(pattern, lambda m: m.group().encode("unicode_escape").decode(), text.replace("\r\n", "\n"))
 
 
 class UI:
@@ -41,29 +53,31 @@ class UI:
 
     # Progress and notices go to stderr so stdout stays clean for answers.
     def info(self, text: str) -> None:
-        print(self.dim(text), file=self.err, flush=True)
+        print(self.dim(printable(text)), file=self.err, flush=True)
 
     def warn(self, text: str) -> None:
-        print(self.yellow(text), file=self.err, flush=True)
+        print(self.yellow(printable(text)), file=self.err, flush=True)
 
     def error(self, text: str) -> None:
-        print(self.red(text), file=self.err, flush=True)
+        print(self.red(printable(text)), file=self.err, flush=True)
 
     def tool_call(self, name: str, summary: str) -> None:
+        name, summary = printable(name), printable(summary)
         print(self.cyan(f"  → {name}") + self.dim(f" {summary}" if summary else ""), file=self.err, flush=True)
 
     def tool_result(self, text: str) -> None:
         if self.verbose:
+            text = printable(text)
             preview = text if len(text) < 600 else text[:600] + " …"
             print(self.dim("    " + preview.replace("\n", "\n    ")), file=self.err, flush=True)
 
     def answer(self, text: str) -> None:
         self.end_stream()
-        print(text, file=self.out, flush=True)
+        print(printable(text, keep_colours=True), file=self.out, flush=True)
 
     def stream_text(self, text: str) -> None:
         """Print part of an answer as it arrives, with no newline."""
-        self.out.write(text)
+        self.out.write(printable(text))
         self.out.flush()
         self._mid_stream = True
 

@@ -15,7 +15,7 @@ from typing import Any, Callable
 from devpilot.config import Integrations
 from devpilot.http import HttpClient, HttpError
 from devpilot.tools import ToolError
-from devpilot.tools.deploy import (GITHUB_API, NETLIFY_API, VERCEL_API, detect_github_repo,
+from devpilot.tools.deploy import (GITHUB_API, NETLIFY_API, VERCEL_API, _segment, detect_github_repo,
                                    detect_netlify_site)
 from devpilot.ui import UI
 
@@ -69,7 +69,7 @@ def _actions_status(status: str, conclusion: str | None) -> str:
 def vercel_source(integ: Integrations, http: HttpClient) -> Fetch:
     def fetch() -> list[Deployment]:
         params: dict[str, Any] = {"limit": RECENT, "projectId": integ.vercel_project, "teamId": integ.vercel_team_id}
-        data = http.get_json(f"{VERCEL_API}/v6/deployments", params=params,
+        data = http.get_json(f"{VERCEL_API}/v7/deployments", params=params,
                              headers={"Authorization": f"Bearer {integ.vercel_token}"})
         out = []
         for d in data.get("deployments", []):
@@ -85,7 +85,7 @@ def vercel_source(integ: Integrations, http: HttpClient) -> Fetch:
 
 def netlify_source(integ: Integrations, http: HttpClient, site: str) -> Fetch:
     def fetch() -> list[Deployment]:
-        data = http.get_json(f"{NETLIFY_API}/sites/{site}/deploys", params={"per_page": RECENT},
+        data = http.get_json(f"{NETLIFY_API}/sites/{_segment(site)}/deploys", params={"per_page": RECENT},
                              headers={"Authorization": f"Bearer {integ.netlify_token}"})
         out = []
         for d in data or []:
@@ -143,7 +143,7 @@ class Watcher:
         self.done: set[str] = set()  # deployments already reported (or finished before we started)
         self.running: set[str] = set()
         self.errors: dict[str, str] = {}  # last error per source, so it is shown once
-        self.first = True
+        self.known: set[str] = set()  # sources that have answered once, so their old failures are not news
 
     def check(self) -> list[Deployment]:
         """One check of every source. Returns the deployments that have newly failed."""
@@ -161,22 +161,22 @@ class Watcher:
                 self.ui.info(f"{name} is reachable again.")
                 del self.errors[name]
             for d in reversed(items):  # oldest first, so reports come in order
-                failed += self._see(d)
-        self.first = False
+                failed += self._see(d, first=name not in self.known)
+            self.known.add(name)
         return failed
 
-    def _see(self, d: Deployment) -> list[Deployment]:
+    def _see(self, d: Deployment, first: bool) -> list[Deployment]:
         if d.key in self.done:
             return []
         if d.status == RUNNING:
             if d.key not in self.running:
                 self.running.add(d.key)
-                if not self.first:
+                if not first:
                     self.ui.info(f"{d.source}: {d.label} started ({d.raw_state}).")
             return []
         self.done.add(d.key)
         self.running.discard(d.key)
-        if self.first:
+        if first:
             return []  # finished before we started watching
         if d.status == FAILED:
             self.ui.warn(f"{d.source}: {d.label} failed ({d.raw_state}).")

@@ -1,8 +1,12 @@
+import re
 import subprocess
 
-from devpilot.cli import main
+import pytest
 
-from conftest import FakeModel, call, say
+from devpilot.cli import main
+from devpilot.http import HttpClient
+
+from conftest import FakeModel, FakeTransport, call, say
 
 
 def run(repo, ui, argv, script, env=None, answers=None, interactive=False):
@@ -20,6 +24,25 @@ def test_ask_is_read_only(repo, ui):
     names = model.tool_names()
     assert "read_file" in names and "edit_file" not in names and "run_command" not in names
     assert "read-only run" in model.calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("argv, task", [
+    (["explain", "app/mathx.py"], "Explain app/mathx.py to a developer who is new"),
+    (["plan", "make", "add()", "accept", "floats"], "without changing any files:\n\nmake add() accept floats"),
+])
+def test_explain_and_plan_read_the_code_but_cannot_change_it(repo, ui, argv, task):
+    before = (repo / "app/mathx.py").read_text()
+    code, model = run(repo, ui, [*argv, "--yes"], [
+        call("read_file", path="app/mathx.py"),
+        call("edit_file", path="app/mathx.py", old_text="a - b", new_text="a + b"),  # not offered, tried anyway
+        say("add() subtracts, see app/mathx.py:2."),
+    ])
+    assert code == 0 and ui.out.getvalue().strip() == "add() subtracts, see app/mathx.py:2."
+    assert task in model.calls[0]["messages"][-1]["content"]
+    assert "return a - b" in model.calls[1]["messages"][-1]["content"]
+    assert "read_file" in model.tool_names()
+    assert not {"edit_file", "write_file", "run_command", "run_tests"} & set(model.tool_names())
+    assert (repo / "app/mathx.py").read_text() == before
 
 
 def test_fix_without_problem_runs_test_workflow_and_edits(repo, ui):
@@ -78,6 +101,34 @@ def test_deploy_offers_deploy_tools_when_configured(repo, ui):
     assert "Vercel" in model.calls[0]["messages"][0]["content"]
 
 
+def test_deploy_follows_a_failed_vercel_build_from_the_log_to_the_file(repo, ui):
+    t = FakeTransport({
+        "/v7/deployments": {"deployments": [{"uid": "dpl_9", "name": "shop", "state": "ERROR", "target": "production"}]},
+        "/v3/deployments/dpl_9/events": [  # newest first, as the API returns them
+            {"type": "stderr", "payload": {"text": "AssertionError: add(2, 3) is -1 (app/mathx.py:2)"}},
+            {"type": "stdout", "payload": {"text": "Running build checks"}},
+        ],
+    })
+
+    def last(messages):
+        return messages[-1]["content"]
+
+    # Each step uses only what the tool before it returned, so the chain breaks if any output loses its lead.
+    model = FakeModel([
+        call("vercel_list_deployments", state="ERROR"),
+        lambda m: call("vercel_build_logs", id_or_url=re.search(r"dpl_\w+", last(m))[0], errors_only=True),
+        lambda m: call("read_file", path=re.search(r"\((\S+):\d+\)", last(m))[1]),
+        lambda m: say("The build fails at app/mathx.py:2: " + re.search(r"return a . b", last(m))[0]),
+    ])
+    env = {"DEVPILOT_PROVIDER": "ollama", "VERCEL_TOKEN": "vtok_1234567890", "VERCEL_PROJECT": "shop"}
+    code = main(["deploy", "-C", str(repo)], model=model, ui=ui, env=env, http=HttpClient(t), interactive=False)
+    assert code == 0
+    assert ui.out.getvalue().strip() == "The build fails at app/mathx.py:2: return a - b"
+    log = model.calls[2]["messages"][-1]["content"]
+    assert "AssertionError" in log and "Running build checks" not in log
+    assert "edit_file" not in model.tool_names() and all(r.method == "GET" for r in t.requests)
+
+
 def test_chat_session(repo, ui):
     code, model = run(repo, ui, ["chat"], [say("Hi!"), say("Still here.")],
                       answers=["hello", "/tools", "again", "/exit"])
@@ -90,7 +141,7 @@ def test_chat_session(repo, ui):
 def test_doctor_reports_setup(repo, ui):
     code, _ = run(repo, ui, ["doctor"], [], env={"GEMINI_API_KEY": "k" * 20})
     out = ui.out.getvalue()
-    assert code == 0 and "provider:    gemini" in out and "python -m pytest -q" in out
+    assert code == 0 and "provider:    gemini" in out and "-m pytest -q" in out
     assert "k" * 20 not in out
 
 

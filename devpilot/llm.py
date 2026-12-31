@@ -1,9 +1,9 @@
 """Model clients.
 
 :class:`OpenAICompatibleClient` speaks the OpenAI chat-completions protocol,
-which almost every provider offers: Gemini, OpenRouter, OpenAI, GitHub Models,
-Groq, Mistral, DeepSeek, Together, Fireworks, xAI, Cerebras, Hugging Face,
-Azure OpenAI, Ollama, LM Studio, vLLM, llama.cpp and more.
+which almost every provider offers: Gemini, OpenRouter, OpenAI, Groq, Mistral,
+DeepSeek, Together, Fireworks, xAI, Cerebras, Hugging Face, Azure OpenAI,
+Ollama, LM Studio, vLLM, llama.cpp and more.
 
 :class:`AnthropicClient` speaks Anthropic's Messages API. The agent keeps its
 conversation in the OpenAI message format, and this client converts it.
@@ -14,9 +14,11 @@ conversation in the OpenAI message format, and this client converts it.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Protocol
+from urllib.parse import urlsplit
 
 from devpilot.http import HttpClient, HttpError, Response, StreamResponse, raise_for_status
 
@@ -28,6 +30,8 @@ class ToolCall:
     id: str
     name: str
     arguments: str  # raw JSON text, as the model sent it
+    # Fields to send back unchanged with this call, such as Gemini's thought signature.
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def parsed_arguments(self) -> dict[str, Any]:
         if not self.arguments or not self.arguments.strip():
@@ -46,22 +50,30 @@ class AssistantMessage:
     # The provider's own content blocks, when a client needs them back unchanged
     # on the next request (Anthropic's thinking blocks). Never shown to anyone.
     raw_blocks: list[dict[str, Any]] | None = None
+    # The same for OpenAI-compatible providers: the model's reasoning, which some of them (DeepSeek)
+    # require back on every later request that has tools. Never shown to anyone.
+    reasoning: dict[str, Any] = field(default_factory=dict)
     # True when the text was already shown as it streamed in.
     streamed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        msg: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
+        msg: dict[str, Any] = {"role": "assistant", "content": self.content or "", **self.reasoning}
         if self.raw_blocks is not None:
             msg[RAW_BLOCKS_KEY] = self.raw_blocks
         if self.tool_calls:
             msg["tool_calls"] = [
-                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}}
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}, **c.extra}
                 for c in self.tool_calls
             ]
         return msg
 
 
 RAW_BLOCKS_KEY = "_anthropic_blocks"
+
+# Fields of a reply that the next request must repeat. Other unknown fields are dropped, because strict
+# providers reject them.
+REASONING_KEYS = ("reasoning_content", "reasoning_details")  # DeepSeek and others; OpenRouter
+CALL_EXTRA_KEY = "extra_content"  # Gemini puts a tool call's thought signature here
 
 
 class ChatModel(Protocol):
@@ -75,10 +87,35 @@ class LLMError(Exception):
     pass
 
 
-def _retry_delay(resp_headers: dict[str, str], attempt: int) -> float:
+_RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
+MAX_WAIT = 90  # seconds. A limit per minute is worth waiting for; one per day is not.
+_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_SPAN = r"(\d+(?:\.\d+)?) ?(ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)(?![a-z])"
+
+
+def _retry_delay(resp_headers: dict[str, str], body: str, attempt: int) -> float:
+    """How long the provider asks to wait: in a header, or in its message ("Please retry in 52.3s", "try again in 6m0s")."""
     retry_after = resp_headers.get("retry-after", "")
-    delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 2 ** attempt
-    return min(delay, 30)
+    if retry_after.replace(".", "", 1).isdigit():
+        return float(retry_after)
+    said = re.search(rf"\b(?:retry|try again) in ((?:{_SPAN} ?)+)", body, re.IGNORECASE)
+    if said:
+        parts = re.findall(_SPAN, said.group(1).lower())
+        seconds = sum(float(n) * _UNITS["ms" if unit == "ms" else unit[0]] for n, unit in parts)
+        return seconds + 1  # a moment more: just before is refused again
+    return 2 ** attempt
+
+
+def _wait_to_retry(client: Any, status: int, resp_headers: dict[str, str], body: str, attempt: int) -> bool:
+    """Wait before the next attempt. False when the provider asks for longer than MAX_WAIT: trying sooner only fails."""
+    delay = _retry_delay(resp_headers, body, attempt)
+    if delay > MAX_WAIT:
+        return False
+    if client.on_wait and delay >= 5:
+        why = "The model provider's rate limit is reached" if status == 429 else f"The model provider is busy (HTTP {status})"
+        client.on_wait(f"{why}. Trying again in {delay:.0f}s.")
+    client._sleep(delay)
+    return True
 
 
 def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: dict[str, Any]) -> Any:
@@ -94,15 +131,19 @@ def _post_with_retries(client: Any, url: str, headers: dict[str, str], payload: 
                 continue
             hint = " Is Ollama running?" if ":11434" in client.base_url else ""
             raise LLMError(f"Could not reach the model at {client.base_url}.{hint} ({e})") from e
-        if resp.status in (429, 500, 502, 503, 504, 529) and attempt < client.max_retries:
+        if resp.status in _RETRY_STATUSES and attempt < client.max_retries:
             attempt += 1
-            client._sleep(_retry_delay(resp.headers, attempt))
-            continue
+            if _wait_to_retry(client, resp.status, resp.headers, resp.text, attempt):
+                continue
         try:
             raise_for_status(resp)
         except HttpError as e:
             raise LLMError(f"The model provider returned an error. {e}") from e
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise LLMError(f"{client.base_url} did not answer with JSON, so it may not be a model API: "
+                           f"{resp.text.strip()[:200]}") from e
 
 
 # Statuses after which a provider is retried once without streaming, in case
@@ -124,20 +165,28 @@ def _stream_with_retries(client: Any, url: str, headers: dict[str, str],
                 continue
             hint = " Is Ollama running?" if ":11434" in client.base_url else ""
             raise LLMError(f"Could not reach the model at {client.base_url}.{hint} ({e})") from e
-        if resp.status in (429, 500, 502, 503, 504, 529) and attempt < client.max_retries:
-            resp.read_text()
+        body = resp.read_text() if resp.status >= 400 else ""
+        if resp.status in _RETRY_STATUSES and attempt < client.max_retries:
             attempt += 1
-            client._sleep(_retry_delay(resp.headers, attempt))
-            continue
+            if _wait_to_retry(client, resp.status, resp.headers, body, attempt):
+                continue
         if resp.status in _NO_STREAM_STATUSES:
-            resp.read_text()
             return None
         if resp.status >= 400:
             try:
-                raise_for_status(Response(resp.status, resp.headers, resp.read_text()))
+                raise_for_status(Response(resp.status, resp.headers, body))
             except HttpError as e:
                 raise LLMError(f"The model provider returned an error. {e}") from e
         return resp
+
+
+def _read_stream(resp: StreamResponse, on_text: TextCallback,
+                 assemble: Callable[[Iterator[dict[str, Any]], TextCallback], AssistantMessage]) -> AssistantMessage:
+    """Build a reply from a stream. Not retried when it breaks: part of the answer may be on screen already."""
+    try:
+        return assemble(sse_events(resp.lines), on_text)
+    except HttpError as e:
+        raise LLMError(f"The answer stopped part way. {e}") from e
 
 
 def sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
@@ -174,8 +223,9 @@ def sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
 def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallback) -> AssistantMessage:
     """Build one reply from chat-completion chunks, including tool calls split across chunks."""
     text: list[str] = []
-    calls: dict[Any, dict[str, str]] = {}
+    calls: dict[Any, dict[str, Any]] = {}
     usage: dict[str, int] = {}
+    reasoning: dict[str, Any] = {}
     for ev in events:
         if "__full__" in ev:
             return parse_completion(ev["__full__"])
@@ -186,6 +236,7 @@ def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallba
             usage = {k: v for k, v in ev["usage"].items() if isinstance(v, int)}
         for choice in ev.get("choices") or []:
             delta = choice.get("delta") or choice.get("message") or {}
+            _add_reasoning(reasoning, delta)
             piece = delta.get("content")
             if isinstance(piece, str) and piece:
                 text.append(piece)
@@ -194,7 +245,8 @@ def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallba
                 key: Any = tc.get("index")
                 if key is None:  # some servers send each call whole, with no index
                     key = tc.get("id") or len(calls)
-                slot = calls.setdefault(key, {"id": "", "name": "", "arguments": ""})
+                slot = calls.setdefault(key, {"id": "", "name": "", "arguments": "", "extra": {}})
+                slot["extra"].update(_call_extra(tc))
                 if tc.get("id"):
                     slot["id"] = tc["id"]
                 fn = tc.get("function") or {}
@@ -205,10 +257,34 @@ def assemble_openai_stream(events: Iterator[dict[str, Any]], on_text: TextCallba
                     slot["arguments"] = json.dumps(args)
                 elif isinstance(args, str):
                     slot["arguments"] += args
-    tool_calls = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"] or "{}")
+    tool_calls = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"] or "{}", extra=c["extra"])
                   for i, c in enumerate(calls.values()) if c["name"]]
     content = "".join(text)
-    return AssistantMessage(content=content or None, tool_calls=tool_calls, usage=usage, streamed=bool(content))
+    return AssistantMessage(content=content or None, tool_calls=tool_calls, usage=usage, streamed=bool(content),
+                            reasoning=reasoning)
+
+
+def _call_extra(raw: dict[str, Any]) -> dict[str, Any]:
+    return {CALL_EXTRA_KEY: raw[CALL_EXTRA_KEY]} if raw.get(CALL_EXTRA_KEY) else {}
+
+
+def _add_reasoning(reasoning: dict[str, Any], delta: dict[str, Any]) -> None:
+    """Add the reasoning in one streamed chunk: text grows, and list items with the same index are one item."""
+    for key in REASONING_KEYS:
+        new = delta.get(key)
+        if isinstance(new, str):
+            reasoning[key] = reasoning.get(key, "") + new
+        elif isinstance(new, list):
+            items = reasoning.setdefault(key, [])
+            for part in new:
+                last = items[-1] if items else None
+                if not isinstance(part, dict) or last is None or "index" not in part or last.get("index") != part["index"]:
+                    items.append(dict(part) if isinstance(part, dict) else part)
+                    continue
+                for k, v in part.items():
+                    grows = k in ("text", "summary", "data") and isinstance(v, str) and isinstance(last.get(k), str)
+                    if grows or v is not None:
+                        last[k] = last[k] + v if grows else v
 
 
 def _model_ids(data: Any) -> list[str]:
@@ -221,7 +297,7 @@ def _model_ids(data: Any) -> list[str]:
             ids.append(str(item.get("id") or item.get("name") or ""))
         elif isinstance(item, str):
             ids.append(item)
-    return sorted(i for i in ids if i)
+    return sorted(i.removeprefix("models/") for i in ids if i)  # Gemini lists models/gemini-..., but takes both
 
 
 class OpenAICompatibleClient:
@@ -234,7 +310,7 @@ class OpenAICompatibleClient:
         http: HttpClient | None = None,
         auth: str = "bearer",
         on_text: TextCallback | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = 0.2,
         timeout: float = 120.0,
         max_retries: int = 3,
         sleep=time.sleep,
@@ -247,9 +323,11 @@ class OpenAICompatibleClient:
         self.on_text = on_text
         self.stream = on_text is not None
         self.temperature = temperature
+        self.reasoning_effort: str | None = None  # the model's own default
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
+        self.on_wait: TextCallback | None = None  # told about each longer wait
 
     def _headers(self) -> dict[str, str]:
         if not self.api_key:
@@ -259,16 +337,40 @@ class OpenAICompatibleClient:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AssistantMessage:
-        payload: dict[str, Any] = {"model": self.model, "messages": _openai_messages(messages),
-                                   "temperature": self.temperature}
+        while True:
+            try:
+                return self._chat(messages, tools)
+            except LLMError as e:
+                if not self._adapt(str(e), bool(tools)):
+                    raise
+            self.stream = self.on_text is not None  # the 400 looked like a provider that doesn't stream
+
+    def _adapt(self, error: str, tools: bool) -> bool:
+        """Change a setting that the model has just rejected, from now on. False when there is nothing to change."""
+        if "HTTP 400" not in error:
+            return False
+        if self.temperature is not None and "temperature" in error.lower():
+            self.temperature = None  # reasoning models, such as OpenAI's, accept only their own
+            return True
+        if tools and self.reasoning_effort is None and re.search(r"reasoning[_. ]effort", error, re.IGNORECASE):
+            self.reasoning_effort = "none"  # OpenAI's newer models take tools here only without reasoning
+            return True
+        return False
+
+    def _chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> AssistantMessage:
+        payload: dict[str, Any] = {"model": self.model, "messages": _openai_messages(messages)}
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+            if self.reasoning_effort:
+                payload["reasoning_effort"] = self.reasoning_effort
         url = f"{self.base_url}/chat/completions"
         if self.stream and self.on_text:
             resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
             if resp is not None:
-                return assemble_openai_stream(sse_events(resp.lines), self.on_text)
+                return _read_stream(resp, self.on_text, assemble_openai_stream)
             self.stream = False  # this provider doesn't stream; stop trying
         return parse_completion(_post_with_retries(self, url, self._headers(), payload))
 
@@ -276,7 +378,7 @@ class OpenAICompatibleClient:
         try:
             return _model_ids(self.http.get_json(f"{self.base_url}/models", headers=self._headers(),
                                                  timeout=self.timeout))
-        except HttpError as e:
+        except (HttpError, ValueError) as e:
             raise LLMError(f"Could not list models at {self.base_url}. {e}") from e
 
 
@@ -295,12 +397,14 @@ def parse_completion(data: Any) -> AssistantMessage:
         args = fn.get("arguments")
         if isinstance(args, dict):  # some local servers send an object, not a string
             args = json.dumps(args)
-        calls.append(ToolCall(id=raw.get("id") or f"call_{i}", name=fn.get("name", ""), arguments=args or "{}"))
+        calls.append(ToolCall(id=raw.get("id") or f"call_{i}", name=fn.get("name", ""), arguments=args or "{}",
+                              extra=_call_extra(raw)))
     content = message.get("content")
     if isinstance(content, list):  # content parts
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
     usage = {k: v for k, v in (data.get("usage") or {}).items() if isinstance(v, int)}
-    return AssistantMessage(content=content, tool_calls=calls, usage=usage)
+    reasoning = {k: message[k] for k in REASONING_KEYS if message.get(k) is not None}
+    return AssistantMessage(content=content, tool_calls=calls, usage=usage, reasoning=reasoning)
 
 
 # --------------------------------------------------------------- Anthropic
@@ -313,6 +417,8 @@ class AnthropicClient:
     Sends no sampling parameters: current Claude models choose their own and
     reject ``temperature``. Thinking blocks come back in ``raw_blocks`` and are
     sent back unchanged on the next turn, as the API requires during tool use.
+    For the same reason the tools stay in every request of a conversation that
+    used them: removing them makes the earlier thinking invalid.
     """
 
     def __init__(
@@ -335,9 +441,11 @@ class AnthropicClient:
         self.on_text = on_text
         self.stream = on_text is not None
         self.max_tokens = max_tokens
+        self._tools: list[dict[str, Any]] = []  # the tools of the last request that had any
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
+        self.on_wait: TextCallback | None = None  # told about each longer wait
 
     def _headers(self) -> dict[str, str]:
         headers = {"anthropic-version": ANTHROPIC_VERSION}
@@ -351,12 +459,15 @@ class AnthropicClient:
         if system:
             payload["system"] = system
         if tools:
-            payload["tools"] = to_anthropic_tools(tools)
+            self._tools = payload["tools"] = to_anthropic_tools(tools)
+        elif self._tools and any(b.get("type") == "tool_use" for m in converted for b in m["content"]):
+            payload["tools"] = self._tools
+            payload["tool_choice"] = {"type": "none"}  # no more tool calls, as the caller asked
         url = f"{self.base_url}/messages"
         if self.stream and self.on_text:
             resp = _stream_with_retries(self, url, self._headers(), {**payload, "stream": True})
             if resp is not None:
-                return assemble_anthropic_stream(sse_events(resp.lines), self.on_text)
+                return _read_stream(resp, self.on_text, assemble_anthropic_stream)
             self.stream = False
         return parse_anthropic(_post_with_retries(self, url, self._headers(), payload))
 
@@ -364,7 +475,7 @@ class AnthropicClient:
         try:
             return _model_ids(self.http.get_json(f"{self.base_url}/models", params={"limit": 1000},
                                                  headers=self._headers(), timeout=self.timeout))
-        except HttpError as e:
+        except (HttpError, ValueError) as e:
             raise LLMError(f"Could not list models at {self.base_url}. {e}") from e
 
 
@@ -502,13 +613,24 @@ def assemble_anthropic_stream(events: Iterator[dict[str, Any]], on_text: TextCal
     return msg
 
 
+LOCAL_TIMEOUT = 900.0  # seconds; a model on your own computer can need minutes for one answer
+
+
 def make_client(cfg: Any, http: HttpClient | None = None,
-                on_text: TextCallback | None = None) -> OpenAICompatibleClient | AnthropicClient:
+                on_text: TextCallback | None = None,
+                on_wait: TextCallback | None = None) -> OpenAICompatibleClient | AnthropicClient:
     """Build the client that matches the configured provider's protocol.
 
     Pass ``on_text`` to stream: it gets each piece of the answer as it arrives.
+    ``on_wait`` gets a line of text before each longer wait for a rate limit.
     """
     if getattr(cfg, "api", "openai") == "anthropic":
-        return AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http, on_text=on_text)
-    return OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http,
-                                  auth=getattr(cfg, "auth", "bearer"), on_text=on_text)
+        claude = AnthropicClient(cfg.base_url, cfg.model, cfg.api_key, http=http, on_text=on_text)
+        claude.on_wait = on_wait
+        return claude
+    client = OpenAICompatibleClient(cfg.base_url, cfg.model, cfg.api_key, http=http,
+                                    auth=getattr(cfg, "auth", "bearer"), on_text=on_text)
+    client.on_wait = on_wait
+    if urlsplit(cfg.base_url).hostname in {"localhost", "127.0.0.1", "::1"}:
+        client.timeout = LOCAL_TIMEOUT
+    return client

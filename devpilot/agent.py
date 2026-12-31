@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from devpilot.llm import ChatModel, ToolCall
+from devpilot.llm import ChatModel, LLMError, ToolCall
 from devpilot.tools import Registry, redact
 from devpilot.ui import UI
 
@@ -43,6 +43,27 @@ class Agent:
         self.messages = self.messages[:1]
 
     def run(self, user_input: str) -> RunResult:
+        try:
+            return self._run(user_input)
+        except (KeyboardInterrupt, LLMError) as e:
+            self.ui.end_stream()
+            self._answer_open_calls()
+            if isinstance(e, LLMError):  # a provider can repeat the key it was sent
+                raise LLMError(redact(str(e), self.secrets)) from e
+            raise
+
+    def _answer_open_calls(self) -> None:
+        """After Ctrl+C, give each tool call that has no result one: providers reject a conversation without it."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            if self.messages[i]["role"] == "assistant":
+                answered = {m.get("tool_call_id") for m in self.messages[i + 1:]}
+                for c in self.messages[i].get("tool_calls") or []:
+                    if c["id"] not in answered:
+                        self.messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["function"]["name"],
+                                              "content": "The user interrupted this tool call, so it may not have finished."})
+                return
+
+    def _run(self, user_input: str) -> RunResult:
         self.messages.append({"role": "user", "content": user_input})
         calls_made: list[str] = []
         usage: dict[str, int] = {}
@@ -84,7 +105,6 @@ class Agent:
             self.ui.tool_call(call.name, "(bad arguments)")
             return f"Error: the arguments were not valid JSON ({e}). Send a JSON object."
         self.ui.tool_call(call.name, _summarize_args(args))
-        result = self.registry.run(call.name, args)
-        result = redact(result, self.secrets)
+        result = self.registry.run(call.name, args, self.secrets)
         self.ui.tool_result(result)
         return result

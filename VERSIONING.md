@@ -41,13 +41,10 @@ While devpilot is below `1.0.0`, any release may contain breaking changes.
 
 ## Planned Releases
 
-Each phase of the [development plan](https://github.com/dileepadev/devpilot/issues/1) ends with a tagged release:
+The [development plan](https://github.com/dileepadev/devpilot/issues/1) had one release for each phase. All three phases were finished before the first release, so they ship together:
 
-| Version  | Milestone                | Phase                                                                            |
-| -------- | ------------------------ | -------------------------------------------------------------------------------- |
-| `v0.1.0` | M1: core agent           | [Phase 1 · Core agent](https://github.com/dileepadev/devpilot/issues/5)          |
-| `v0.2.0` | M2: deploy doctor        | [Phase 2 · Deploy doctor](https://github.com/dileepadev/devpilot/issues/11)      |
-| `v1.0.0` | M3: tested and published | [Phase 3 · Polish and publish](https://github.com/dileepadev/devpilot/issues/16) |
+- **`v0.1.0`:** [Phase 1 · Core agent](https://github.com/dileepadev/devpilot/issues/5), [Phase 2 · Deploy doctor](https://github.com/dileepadev/devpilot/issues/11) and [Phase 3 · Polish and publish](https://github.com/dileepadev/devpilot/issues/16)
+- **`v1.0.0`:** the same commands, flags and environment variables, declared stable after people have used `v0.1.0`
 
 ## Release Process
 
@@ -55,7 +52,7 @@ All notable changes are documented in the [CHANGELOG.md](CHANGELOG.md) file.
 
 ### Typical Steps
 
-1. Meet the exit criteria of the phase issue (all `priority: must` sub-issues closed)
+1. Close every `priority: must` issue planned for the release
 2. Run `pytest` on every supported Python version (CI does this), and try the release on a real repository with a real model
 3. Update the `CHANGELOG.md` with categorized entries:  
    - **Added**, **Changed**, **Fixed**, **Removed**

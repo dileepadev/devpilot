@@ -1,6 +1,12 @@
 # devpilot
 
-A software engineering agent for your terminal. One CLI that:
+A software engineering agent for your terminal. It works in your repository and, by default, asks before it changes a file or runs a command.
+
+![devpilot fix in a terminal: it asks to run the failing tests, finds the bug, shows a one-line diff to approve, and runs the tests again, which pass](docs/assets/devpilot-fix.png)
+
+*A real `devpilot fix` run on a small demo project with a 2.5 GB local model, replayed with approvals on and shortened where you see ⋯.*
+
+One CLI that:
 
 - **answers questions about any codebase** by searching and reading the code itself, with `path:line` references
 - **fixes bugs**: runs your tests, finds the root cause, edits the code and re-runs the tests to prove it
@@ -9,16 +15,16 @@ A software engineering agent for your terminal. One CLI that:
 - **diagnoses deployments**: reads failing Vercel and Netlify deploys, Supabase health and logs, failing GitHub Actions runs and Sentry errors, then maps each error back to the code that caused it, once or in watch mode
 - **writes commit messages** for your staged changes
 
-It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI, Anthropic, GitHub Models, Groq, Mistral and more, Azure OpenAI, local Ollama, LM Studio or vLLM, or any OpenAI-compatible endpoint. It needs only Python 3.10 or newer, with no other dependencies.
+It works with a model from any provider: Gemini (free tier), OpenRouter, OpenAI, Anthropic, Groq, Mistral and more, Azure OpenAI, local Ollama, LM Studio or vLLM, or any OpenAI-compatible endpoint. It needs only Python 3.10 or newer, with no other dependencies.
 
 What it never does without asking you first:
 
-- edit or create a file, run your tests or run any other command
-- run a destructive command (`rm -rf`, `git push`, `sudo`, deploys and similar), even with `--yes`
+- edit or create a file, run your tests or run any other command, unless you pass `--yes`
+- run a command on its dangerous list (`rm -rf`, `git push`, `sudo`, deploys, reading `.env` and similar), even with `--yes`
 - post anything to GitHub, even with `--yes`
 - change a deployment: every deploy tool only reads, so it never redeploys, rolls back or changes settings
 
-It never reads `.env` files or keys, and it masks secrets before anything reaches the model.
+Its tools never read `.env` files or keys, in your files or in git history, and it masks the secrets it recognizes before anything reaches the model.
 
 ## Install
 
@@ -29,6 +35,8 @@ pip install -e .            # or: pipx install -e .
 devpilot --help
 devpilot --version
 ```
+
+Or install it without a clone: `pipx install git+https://github.com/dileepadev/devpilot.git`.
 
 You need Python 3.10 or newer and `git`. Every command takes `--help`.
 
@@ -45,30 +53,35 @@ devpilot models                  # the models the chosen provider offers
 
 | Provider | Key | Default model |
 | --- | --- | --- |
-| Gemini (free tier) | `GEMINI_API_KEY` | `gemini-2.5-flash` |
+| Gemini (free tier) | `GEMINI_API_KEY` | `gemini-3.8-flash` |
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` |
-| OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` |
-| Anthropic (native Messages API) | `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
-| GitHub Models | `GITHUB_TOKEN` and `--provider github` | `openai/gpt-4.1-mini` |
-| Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-6-luna` |
+| Anthropic (native Messages API) | `ANTHROPIC_API_KEY` | `claude-opus-5-6` |
+| Groq | `GROQ_API_KEY` | `openai/gpt-oss-120b` |
 | Mistral | `MISTRAL_API_KEY` | `mistral-large-latest` |
-| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-chat` |
-| Together AI | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
-| Fireworks AI | `FIREWORKS_API_KEY` | `accounts/fireworks/models/llama-v3p3-70b-instruct` |
-| xAI | `XAI_API_KEY` | `grok-4` |
-| Cerebras | `CEREBRAS_API_KEY` | `llama-3.3-70b` |
+| DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-flash` |
+| Together AI | `TOGETHER_API_KEY` | `zai-org/GLM-5.3-Flash` |
+| Fireworks AI | `FIREWORKS_API_KEY` | `accounts/fireworks/models/glm-5p3-flash` |
+| xAI | `XAI_API_KEY` | `grok-4.7` |
+| Cerebras | `CEREBRAS_API_KEY` | `gpt-oss-120b` |
 | Hugging Face | `HF_TOKEN` and `--provider huggingface` | `openai/gpt-oss-120b` |
 | Azure OpenAI | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` and `--provider azure` | your deployment, in `AZURE_OPENAI_DEPLOYMENT` |
 | Ollama (local) | nothing, just run Ollama | `qwen2.5-coder:7b` |
 | LM Studio, vLLM, llama.cpp (local) | `--provider lmstudio`, `vllm` or `llamacpp` | pick with `--model` |
 | Anything else | `DEVPILOT_BASE_URL` and `DEVPILOT_API_KEY` | set `DEVPILOT_MODEL` |
 
-Default models change often; `devpilot models` shows what your key can use today. Pick a model that supports tool calling.
+Providers retire models often. These defaults were checked against each provider's documentation or model list in December 2026; `devpilot models` shows what your key can use today. Pick a model that supports tool calling.
+
+**Free tiers are small.** Each question takes several requests, one for every step. In December 2026, Gemini's free tier allowed 5 requests a minute and 20 a day for the default model; devpilot waits for a limit per minute, and stops with the provider's message at a limit per day. Other models have their own limits, so try `--model gemini:gemini-3.5-flash-lite`. On OpenRouter, `openrouter/auto` needs credits; without them, use `--model openrouter:openrouter/free`.
+
+**Keys in a `.env` file** are not read by devpilot. Load them into your shell first: `set -a; . ./.env; set +a`.
+
+**Local models need a big enough context.** On a computer with little graphics memory, Ollama gives a model only 4,096 tokens by default, which one large file can fill. Start it with more, for example `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`, or set the same variable for the Ollama service.
 
 ### Pick a provider and model
 
-- **One run:** `--model groq:llama-3.3-70b-versatile` names the provider and the model together. `--provider` and `--model` also work on their own.
-- **Every run:** set `DEVPILOT_MODEL=anthropic:claude-opus-5-5`, or `DEVPILOT_PROVIDER` and `DEVPILOT_MODEL`.
+- **One run:** `--model groq:openai/gpt-oss-120b` names the provider and the model together. `--provider` and `--model` also work on their own.
+- **Every run:** set `DEVPILOT_MODEL=anthropic:claude-opus-5-6`, or `DEVPILOT_PROVIDER` and `DEVPILOT_MODEL`.
 - **Any other endpoint:** set `DEVPILOT_BASE_URL` (and `DEVPILOT_API_KEY` if it needs one). It speaks the OpenAI chat-completions protocol by default; set `DEVPILOT_API=anthropic` for an endpoint that speaks Anthropic's Messages API, and `DEVPILOT_AUTH=api-key` for one that wants an `api-key` header.
 - `DEVPILOT_API_KEY` overrides the provider's own key variable when both are set.
 
@@ -149,10 +162,10 @@ All deploy tools are read-only. devpilot never redeploys, rolls back or changes 
 
 - **Approval modes.** By default devpilot asks before each risky action. `--yes` approves routine ones, and in read-only modes every risky action is refused. When nobody is at the terminal (a script or CI), anything that needs a person is refused instead of waiting.
 - **Read-only modes.** `ask`, `explain`, `plan`, `review`, `pr`, `deploy` and `commit` get no edit or shell tools at all.
-- **Approval before anything changes.** `edit_file`, `write_file`, `run_tests` and `run_command` show a preview (a coloured diff for edits) and wait for `y`, `n` or `a` (always for this tool). If you say no, you can tell the agent what to do instead.
-- **`--yes` has limits.** It approves routine edits and commands, but destructive commands (`rm -rf`, `git push`, `git reset --hard`, `sudo`, `curl | sh`, deploys, `drop table` and similar) still ask a person, and are refused when nobody is at the terminal.
-- **Sandboxed paths.** Every path must stay inside the repository.
-- **Secrets stay out.** `.env*` files (except `.env.example`), keys and certificates are never read, searched or edited. API keys are removed from the environment of commands the agent runs, and secret-looking strings (tokens, JWTs, `password=` lines and your configured keys) are masked before tool output reaches the model.
+- **Approval before anything changes.** `edit_file`, `write_file`, `run_tests` and `run_command` show a preview (a coloured diff for edits) and wait for `y`, `n` or `a` (always for this tool). Control characters in a command or a diff are spelled out, so it can't disguise itself. If you say no, you can tell the agent what to do instead.
+- **`--yes` has limits.** It approves routine edits and commands, but dangerous commands (`rm -rf`, `git push`, `git reset --hard`, `sudo`, `curl | sh`, deploys, `terraform destroy`, `drop table`, commands that name `.env` or a private key, and similar) still ask a person, and are refused when nobody is at the terminal. The list catches mistakes; it can't stop a model that hides what a command does, so use `--yes` only with repositories you trust.
+- **Sandboxed paths.** Every path must stay inside the repository, and outside its `.git` folder.
+- **Secrets stay out.** `.env` files (except `.env.example`), keys, certificates and other files that usually hold secrets are never read, searched or edited by devpilot's tools, and the `git` tool doesn't show them from an old commit either. A command you approve runs as you, so it can read them. API keys are removed from the environment of commands the agent runs, and secret-looking strings (tokens, JWTs, `password=` lines and your configured keys) are masked before tool output reaches the model.
 - **Posting to GitHub needs you.** `devpilot pr --post` shows the review and posts it only after you type `y`, even with `--yes`. The model has no tool that posts.
 - **Git is read-only** through the `git` tool. Anything else goes through `run_command` and its approval.
 

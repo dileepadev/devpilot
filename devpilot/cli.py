@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Callable, Sequence
 
 from devpilot import __version__
@@ -18,7 +20,7 @@ from devpilot.llm import ChatModel, LLMError, make_client
 from devpilot.prompts import READ_ONLY_MODES, system_prompt, task_prompt
 from devpilot.tools import Registry, ToolError, redact
 from devpilot.tools.deploy import GitHubCITools, register_deploy_tools
-from devpilot.tools.repo import RepoTools
+from devpilot.tools.repo import RepoTools, is_secret_file
 from devpilot.ui import UI
 from devpilot.watch import DEFAULT_INTERVAL, MIN_INTERVAL, build_sources, failure_focus, watch
 
@@ -37,7 +39,7 @@ EPILOG = """examples:
   devpilot commit --apply           # write a commit message for staged changes
   devpilot chat                     # interactive session with every tool
   devpilot providers                # every model provider and whether its key is set
-  devpilot ask --model anthropic:claude-opus-5-5 "how does auth work?"
+  devpilot ask --model anthropic:claude-opus-5-6 "how does auth work?"
 """
 
 
@@ -45,7 +47,7 @@ def _common(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("model and run options")
     g.add_argument("-C", "--repo", default=".", help="repository to work in (default: current directory)")
     g.add_argument("--provider", help="any provider from 'devpilot providers', or custom")
-    g.add_argument("--model", help="model name, or provider:model such as groq:llama-3.3-70b-versatile")
+    g.add_argument("--model", help="model name, or provider:model such as groq:openai/gpt-oss-120b")
     g.add_argument("--base-url", help="any OpenAI-compatible (or, with DEVPILOT_API=anthropic, Anthropic) endpoint")
     g.add_argument("--max-steps", type=int, help="most tool-using turns per request (default 25)")
     g.add_argument("-y", "--yes", action="store_true",
@@ -110,10 +112,17 @@ def _interval(value: str) -> float:
 
 
 def _git(cfg: Config, *args: str) -> str:
-    proc = subprocess.run(["git", "--no-pager", *args], cwd=cfg.repo, capture_output=True, text=True)
+    proc = subprocess.run(["git", "--no-pager", *args], cwd=cfg.repo, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise ConfigError(proc.stderr.strip() or f"git {' '.join(args)} failed")
     return proc.stdout
+
+
+def _secret_files(cfg: Config, rng: list[str]) -> list[str]:
+    """Changed files that must not be shown to the model, such as a committed .env."""
+    names = _git(cfg, "diff", "--name-only", "--no-renames", "-z", *rng).split("\0")
+    return [n for n in names if n and is_secret_file(Path(n))]
 
 
 def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
@@ -123,22 +132,43 @@ def _diff_input(cfg: Config, staged: bool, base: str | None) -> str:
         rng, label = [f"{base}...HEAD"], f"changes since {base}"
     else:
         rng, label = ["HEAD"], "uncommitted changes"
-    diff = _git(cfg, "diff", *rng)
-    if not diff.strip():
+    hidden = _secret_files(cfg, rng)
+    if hidden:
+        rng += ["--", *(f":(top,exclude,literal){n}" for n in hidden)]
+        label += f" (secret files changed but not shown: {', '.join(hidden)})"
+    diff = redact(_git(cfg, "diff", *rng), cfg.secrets())  # before it is cut, which could leave half of a key
+    if not diff.strip() and not hidden:
         return ""
     stat = _git(cfg, "diff", "--stat", *rng)
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n… (diff cut; use the git tool to read the rest)"
-    return f"Here are the {label}:\n\n{stat}\n```diff\n{diff}\n```"
+    return redact(f"Here are the {label}:\n\n{stat}\n```diff\n{diff}\n```", cfg.secrets())
+
+
+def _untracked(cfg: Config) -> str:
+    """New files that git doesn't track yet: a diff leaves them out, so the reviewer has to be told."""
+    names = [n for n in _git(cfg, "ls-files", "-z", "--others", "--exclude-standard", "--full-name").split("\0") if n]
+    if not names:
+        return ""
+    more = f"\n… and {len(names) - 50} more" if len(names) > 50 else ""
+    return "New files, not in the diff. Read each one with read_file and review it too:\n\n" \
+        + "\n".join(f"- {n}" for n in names[:50]) + more
+
+
+def _commit_message(answer: str) -> str:
+    """The message without the code fence that some models put around it."""
+    text = answer.strip()
+    fenced = re.fullmatch(r"```[\w-]*\n(.*?)\n?```", text, re.DOTALL)
+    return (fenced.group(1) if fenced else text.strip("`")).strip()
 
 
 def _pr_input(github: GitHubCITools, number: int, repo: str | None, secrets: list[str]) -> str:
     details = github.pull_request(number, repo)
     files = github.pull_files(number, repo)
-    text = f"{details}\n\n## Changes\n{files}"
+    text = redact(f"{details}\n\n## Changes\n{files}", secrets)
     if len(text) > MAX_DIFF_CHARS:
         text = text[:MAX_DIFF_CHARS] + "\n… (cut; use gh_pull_files or read the files for the rest)"
-    return redact(text, secrets)
+    return text
 
 
 REVIEW_FOOTER = "\n\n---\n_Review written by devpilot. A person approved posting it._"
@@ -213,9 +243,9 @@ def build_agent(cfg: Config, mode: str, ui: UI, approver: Approver, *, http: Htt
     read_only = mode in READ_ONLY_MODES
     if read_only:
         registry = registry.without_risky()
-    model = model or make_client(cfg, http, on_text=ui.stream_text if stream else None)
-    agent = Agent(model, registry, system_prompt(cfg.repo, integrations, read_only), ui=ui,
-                  max_steps=cfg.max_steps, secrets=cfg.secrets())
+    model = model or make_client(cfg, http, on_text=ui.stream_text if stream else None, on_wait=ui.info)
+    prompt = redact(system_prompt(cfg.repo, integrations, read_only), cfg.secrets())
+    agent = Agent(model, registry, prompt, ui=ui, max_steps=cfg.max_steps, secrets=cfg.secrets())
     return agent, integrations
 
 
@@ -268,7 +298,7 @@ def _models(cfg: Config, ui: UI, http: HttpClient | None) -> int:
     try:
         names = client.list_models()
     except LLMError as e:
-        ui.error(str(e))
+        ui.error(redact(str(e), cfg.secrets()))
         return 1
     if not names:
         ui.answer(f"{cfg.provider} did not list any models.")
@@ -365,6 +395,8 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
                 mode = "fix_tests"
         elif command == "review":
             text = _diff_input(cfg, args.staged, args.base)
+            if not args.staged and not args.base:
+                text = "\n\n".join(part for part in (text, _untracked(cfg)) if part)
             if not text:
                 ui.answer("There are no changes to review.")
                 return 0
@@ -421,7 +453,7 @@ def main(argv: Sequence[str] | None = None, *, model: ChatModel | None = None, h
         return _post_review(github, args.number, args.github_repo, result.answer, approver, ui, cfg.secrets())
 
     if command == "commit" and args.apply:
-        message = result.answer.strip().strip("`").strip()
+        message = _commit_message(result.answer)
         ok, reason = approver.confirm("git_commit", "commit the staged changes with this message", message)
         if not ok:
             ui.warn(reason)

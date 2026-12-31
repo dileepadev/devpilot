@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from devpilot.tools import redact
+from devpilot.tools.repo import is_secret_file
+
 BASE = """You are devpilot, a careful senior software engineer working in a terminal.
 You are working in the repository at {root}.
 
@@ -90,10 +93,12 @@ READ_ONLY_MODES = {"ask", "explain", "plan", "review", "pr", "deploy", "commit"}
 
 
 def load_notes(root: Path, limit: int = 6000) -> str:
+    """The repository's notes for the agent. A link out of the repository or to a secret file is ignored."""
+    root = root.resolve()
     for name in (".devpilot.md", "AGENTS.md", "CLAUDE.md"):
-        p = root / name
-        if p.is_file():
-            text = p.read_text(encoding="utf-8", errors="replace")[:limit]
+        p = (root / name).resolve()
+        if p.is_file() and root in p.parents and not is_secret_file(p):
+            text = redact(p.read_text(encoding="utf-8", errors="replace"))[:limit]
             return f"\nProject notes from {name} (follow them):\n{text}\n"
     return ""
 
