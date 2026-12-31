@@ -13,6 +13,8 @@ See [VERSIONING.md](VERSIONING.md) for the release process.
 
 ## [Unreleased]
 
+- Changes for the next release are available in development branches.
+
 ## [v0.1.0] - 2026-12-31
 
 The first release. "Fixed" and "Changed" are measured against earlier versions on `main`.
@@ -83,5 +85,11 @@ The first release. "Fixed" and "Changed" are measured against earlier versions o
 - ...
 -->
 
-[Unreleased]: https://github.com/dileepadev/devpilot/compare/v0.1.0...main
+<!-- e.g., -->
+<!-- Unreleased -->
+<!-- v2.0.0 -->
+<!-- v0.1.0 -->
+<!-- v0.0.1 -->
+
+[Unreleased]: https://github.com/dileepadev/devpilot/branches
 [v0.1.0]: https://github.com/dileepadev/devpilot/releases/tag/v0.1.0
